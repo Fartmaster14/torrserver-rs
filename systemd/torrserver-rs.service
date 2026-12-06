@@ -1,0 +1,32 @@
+[Unit]
+Description=TorrServer-RS BitTorrent HTTP Streaming Server (Hardened / No Self-Update)
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=torrserver
+Group=torrserver
+StateDirectory=torrserver
+WorkingDirectory=/var/lib/torrserver
+Environment=RUST_LOG=info,librqbit_upnp=error
+# For public VPS deployments: bind behind a TLS reverse proxy with `-i 127.0.0.1`
+# or use built-in HTTPS (`--ssl --sslport 8091 --sslcert ... --sslkey ...`)
+# and enable Basic Auth with `-a` (`--httpauth`, reading `/var/lib/torrserver/accs.db`).
+ExecStart=/usr/local/bin/torrserver-rs -p 8090 -d /var/lib/torrserver
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Security hardening: executable stays read-only (`root:root` in `/usr/local/bin`).
+# Web UI in-place self-update is disabled in this mode; update via install.sh or manually.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/torrserver
+
+[Install]
+WantedBy=multi-user.target

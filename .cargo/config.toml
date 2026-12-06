@@ -1,0 +1,19 @@
+# Cross-platform build configuration for torrserver-rs (Phase 6).
+# Linkers for Linux musl targets are provided by `cargo-zigbuild` (`zig cc`).
+# Linkers/CC/AR for Android targets are provided by `cargo-ndk` via ANDROID_NDK_HOME.
+# Linkers for Windows MSVC targets (x86_64 & aarch64) are discovered from Visual Studio Build Tools.
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.armv7-unknown-linux-musleabihf]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

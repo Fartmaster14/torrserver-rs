@@ -1,0 +1,11 @@
+/target/
+/dist/
+/reference_torrserver/
+/web-ui/node_modules/
+*.log
+*.pdb
+config.db
+config.redb
+review_*.txt
+.DS_Store
+Thumbs.db

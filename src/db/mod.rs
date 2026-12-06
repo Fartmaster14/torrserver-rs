@@ -1,0 +1,654 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, bail};
+use parking_lot::Mutex;
+use redb::{
+    CompactionMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
+};
+
+pub mod bbolt;
+
+use crate::models::{BTSets, TorrentDBRecord, Viewed, WafLists};
+
+const SETTINGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
+const TORRENTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("torrents");
+const VIEWED_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("viewed");
+const WAF_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("waf");
+
+const SETTINGS_KEY_BITTORR: &str = "BitTorr";
+const WAF_KEY_LISTS: &str = "lists";
+
+#[derive(Clone)]
+enum DbBackend {
+    ReadWrite(Arc<Database>),
+    ReadOnly(Option<Arc<ReadOnlyDatabase>>),
+}
+
+/// Pure-Rust ACID persistence layer backed by `redb`.
+#[derive(Clone)]
+pub struct TorrDb {
+    data_dir: PathBuf,
+    read_only: bool,
+    backend: DbBackend,
+    json_lock: Arc<Mutex<()>>,
+}
+
+impl TorrDb {
+    /// Opens `<data_dir>/config.redb`. In read-only mode (`--rdb`), avoids creating or writing DB files.
+    pub fn open(data_dir: &Path, read_only: bool) -> anyhow::Result<Self> {
+        let db_path = data_dir.join("config.redb");
+
+        let mut auto_import_legacy = false;
+
+        let backend = if read_only {
+            if db_path.exists() {
+                let ro = ReadOnlyDatabase::open(&db_path)
+                    .with_context(|| format!("failed to open read-only redb at {}", db_path.display()))?;
+                DbBackend::ReadOnly(Some(Arc::new(ro)))
+            } else {
+                DbBackend::ReadOnly(None)
+            }
+        } else {
+            fs::create_dir_all(data_dir).with_context(|| {
+                format!("failed to create data directory {}", data_dir.display())
+            })?;
+            let existing_db_len = fs::metadata(&db_path).map_or(0, |m| m.len());
+            let mut db = Database::create(&db_path)
+                .with_context(|| format!("failed to open redb at {}", db_path.display()))?;
+            let write_txn = db.begin_write()?;
+            let had_upgrades = {
+                let settings_tbl = write_txn.open_table(SETTINGS_TABLE)?;
+                let mut torrents_tbl = write_txn.open_table(TORRENTS_TABLE)?;
+                write_txn.open_table(VIEWED_TABLE)?;
+                write_txn.open_table(WAF_TABLE)?;
+
+                auto_import_legacy = settings_tbl.is_empty()? && torrents_tbl.is_empty()?;
+
+                // Upgrade legacy `[u8]` `info_bytes` arrays to base64 and wrap raw Go `info` dicts.
+                let mut upgrades: Vec<(String, Vec<u8>)> = Vec::new();
+                for item in torrents_tbl.iter()? {
+                    let (k, v) = item?;
+                    let raw = v.value();
+                    let has_array_bytes = raw
+                        .windows(b"\"info_bytes\":[".len())
+                        .any(|w| w == b"\"info_bytes\":[");
+                    if let Ok(mut rec) = serde_json::from_slice::<TorrentDBRecord>(raw) {
+                        let normalized =
+                            bbolt::normalize_torrent_bytes(rec.info_bytes.clone()).unwrap_or_default();
+                        let changed = normalized != rec.info_bytes;
+                        if has_array_bytes || changed {
+                            rec.info_bytes = normalized;
+                            if let Ok(compact) = serde_json::to_vec(&rec) {
+                                upgrades.push((k.value().to_owned(), compact));
+                            }
+                        }
+                    }
+                }
+                let had_upgrades = !upgrades.is_empty();
+                for (k, compact) in upgrades {
+                    torrents_tbl.insert(k.as_str(), compact.as_slice())?;
+                }
+                had_upgrades
+            };
+            write_txn.commit()?;
+            if had_upgrades || existing_db_len > 1024 * 1024 {
+                let _ = db.compact(CompactionMode::Maximum);
+            }
+            DbBackend::ReadWrite(Arc::new(db))
+        };
+
+        let torr_db = Self {
+            data_dir: data_dir.to_owned(),
+            read_only,
+            backend,
+            json_lock: Arc::new(Mutex::new(())),
+        };
+
+        let legacy_path = data_dir.join("config.db");
+        if !read_only && auto_import_legacy && legacy_path.exists() {
+            match torr_db.import_bbolt_file(&legacy_path) {
+                Ok(stats) => {
+                    tracing::info!(
+                        torrents = stats.imported_torrents,
+                        viewed = stats.imported_viewed,
+                        settings = stats.imported_settings,
+                        path = %legacy_path.display(),
+                        "auto-imported legacy Go TorrServer config.db"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, path = %legacy_path.display(), "failed auto-importing config.db");
+                }
+            }
+        }
+
+        Ok(torr_db)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Loads `BTSets` from `settings.json` (if present and valid) or `redb`, falling back to defaults.
+    pub fn load_btsets(&self) -> anyhow::Result<BTSets> {
+        {
+            let _guard = self.json_lock.lock();
+            let json_path = self.data_dir.join("settings.json");
+            if json_path.exists()
+                && let Ok(raw) = fs::read(&json_path)
+                && let Ok(root) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && let Some(bt) = root.get("BitTorr")
+                && let Ok(mut sets) = serde_json::from_value::<BTSets>(bt.clone())
+            {
+                sets.normalize();
+                return Ok(sets);
+            }
+        }
+
+        if let Some(bytes) = self.get_raw(SETTINGS_TABLE, SETTINGS_KEY_BITTORR)? {
+            let mut sets: BTSets = serde_json::from_slice(&bytes)
+                .context("failed to deserialize BTSets from redb")?;
+            sets.normalize();
+            return Ok(sets);
+        }
+
+        let sets = BTSets::default();
+        if !self.read_only {
+            self.save_btsets(&sets)?;
+        }
+        Ok(sets)
+    }
+
+    /// Persists `BTSets` into `redb` and synchronizes `settings.json` (deleting stale JSON when disabled).
+    pub fn save_btsets(&self, sets: &BTSets) -> anyhow::Result<BTSets> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let mut normalized = sets.clone();
+        normalized.normalize();
+        let bytes = serde_json::to_vec(&normalized)?;
+
+        let _guard = self.json_lock.lock();
+        self.put_raw(SETTINGS_TABLE, SETTINGS_KEY_BITTORR, &bytes)?;
+
+        if normalized.store_settings_in_json {
+            self.write_settings_json_key_locked("BitTorr", serde_json::to_value(&normalized)?)?;
+        } else {
+            let json_path = self.data_dir.join("settings.json");
+            match fs::remove_file(&json_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(normalized)
+    }
+
+    /// Resets settings to defaults and saves them.
+    pub fn reset_btsets(&self) -> anyhow::Result<BTSets> {
+        let defaults = BTSets::default();
+        self.save_btsets(&defaults)
+    }
+
+    /// Inserts or updates a torrent record in `redb`.
+    pub fn upsert_torrent(&self, record: &TorrentDBRecord) -> anyhow::Result<()> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let hash = record.hash.to_ascii_lowercase();
+        let bytes = serde_json::to_vec(record)?;
+        self.put_raw(TORRENTS_TABLE, &hash, &bytes)
+    }
+
+    pub fn get_torrent(&self, hash: &str) -> anyhow::Result<Option<TorrentDBRecord>> {
+        let key = hash.to_ascii_lowercase();
+        let Some(bytes) = self.get_raw(TORRENTS_TABLE, &key)? else {
+            return Ok(None);
+        };
+        let rec: TorrentDBRecord = serde_json::from_slice(&bytes)?;
+        Ok(Some(rec))
+    }
+
+    pub fn list_torrents(&self) -> anyhow::Result<Vec<TorrentDBRecord>> {
+        let entries = self.list_raw(TORRENTS_TABLE)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            if let Ok(rec) = serde_json::from_slice::<TorrentDBRecord>(&bytes) {
+                out.push(rec);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| b.title.cmp(&a.title))
+        });
+        Ok(out)
+    }
+
+    pub fn remove_torrent(&self, hash: &str) -> anyhow::Result<()> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let key = hash.to_ascii_lowercase();
+        self.delete_raw(TORRENTS_TABLE, &key)
+    }
+
+    /// Marks a file index as viewed (storing `timecode` only when `track_timecode` is true).
+    pub fn set_viewed(
+        &self,
+        hash: &str,
+        file_index: i32,
+        timecode: f64,
+        track_timecode: bool,
+    ) -> anyhow::Result<()> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let key = hash.to_ascii_lowercase();
+        let db = self.rw_db()?;
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(VIEWED_TABLE)?;
+            let mut map = match table.get(key.as_str())? {
+                Some(guard) => serde_json::from_slice::<BTreeMap<i32, f64>>(guard.value())
+                    .unwrap_or_default(),
+                None => BTreeMap::new(),
+            };
+            let tc = if track_timecode { timecode } else { 0.0 };
+            map.insert(file_index, tc);
+            let encoded = serde_json::to_vec(&map)?;
+            table.insert(key.as_str(), encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Removes one viewed file index, or all entries for `hash` when `file_index == -1`.
+    pub fn remove_viewed(&self, hash: &str, file_index: i32) -> anyhow::Result<()> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let key = hash.to_ascii_lowercase();
+        let db = self.rw_db()?;
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(VIEWED_TABLE)?;
+            if file_index == -1 {
+                table.remove(key.as_str())?;
+            } else {
+                let existing = table.get(key.as_str())?.map(|guard| {
+                    serde_json::from_slice::<BTreeMap<i32, f64>>(guard.value())
+                        .unwrap_or_default()
+                });
+                if let Some(mut map) = existing {
+                    map.remove(&file_index);
+                    let encoded = serde_json::to_vec(&map)?;
+                    table.insert(key.as_str(), encoded.as_slice())?;
+                }
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Lists viewed records for one hash or all hashes when `hash` is empty.
+    pub fn list_viewed(&self, hash: &str) -> anyhow::Result<Vec<Viewed>> {
+        let mut out = Vec::new();
+        if !hash.is_empty() {
+            let key = hash.to_ascii_lowercase();
+            if let Some(bytes) = self.get_raw(VIEWED_TABLE, &key)?
+                && let Ok(map) = serde_json::from_slice::<BTreeMap<i32, f64>>(&bytes)
+            {
+                for (file_index, timecode) in map {
+                    out.push(Viewed {
+                        hash: key.clone(),
+                        file_index,
+                        timecode,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
+        for (key, bytes) in self.list_raw(VIEWED_TABLE)? {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<i32, f64>>(&bytes) {
+                for (file_index, timecode) in map {
+                    out.push(Viewed {
+                        hash: key.clone(),
+                        file_index,
+                        timecode,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_waf(&self) -> anyhow::Result<WafLists> {
+        if let Some(bytes) = self.get_raw(WAF_TABLE, WAF_KEY_LISTS)? {
+            let waf: WafLists = serde_json::from_slice(&bytes)?;
+            return Ok(waf);
+        }
+        Ok(WafLists::default())
+    }
+
+    pub fn save_waf(&self, waf: &WafLists) -> anyhow::Result<()> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let bytes = serde_json::to_vec(waf)?;
+        self.put_raw(WAF_TABLE, WAF_KEY_LISTS, &bytes)
+    }
+
+    fn rw_db(&self) -> anyhow::Result<&Database> {
+        match &self.backend {
+            DbBackend::ReadWrite(db) => Ok(db.as_ref()),
+            DbBackend::ReadOnly(_) => bail!("read-only DB mode"),
+        }
+    }
+
+    fn get_raw(&self, table_def: TableDefinition<&str, &[u8]>, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        match &self.backend {
+            DbBackend::ReadWrite(db) => {
+                let read_txn = db.begin_read()?;
+                let table = read_txn.open_table(table_def)?;
+                Ok(table.get(key)?.map(|g| g.value().to_vec()))
+            }
+            DbBackend::ReadOnly(Some(db)) => {
+                let read_txn = db.begin_read()?;
+                match read_txn.open_table(table_def) {
+                    Ok(table) => Ok(table.get(key)?.map(|g| g.value().to_vec())),
+                    Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            DbBackend::ReadOnly(None) => Ok(None),
+        }
+    }
+
+    fn list_raw(&self, table_def: TableDefinition<&str, &[u8]>) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        match &self.backend {
+            DbBackend::ReadWrite(db) => {
+                let read_txn = db.begin_read()?;
+                let table = read_txn.open_table(table_def)?;
+                collect_table_entries(&table)
+            }
+            DbBackend::ReadOnly(Some(db)) => {
+                let read_txn = db.begin_read()?;
+                match read_txn.open_table(table_def) {
+                    Ok(table) => collect_table_entries(&table),
+                    Err(redb::TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            DbBackend::ReadOnly(None) => Ok(Vec::new()),
+        }
+    }
+
+    fn put_raw(
+        &self,
+        table_def: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &[u8],
+    ) -> anyhow::Result<()> {
+        let db = self.rw_db()?;
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(table_def)?;
+            table.insert(key, value)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn delete_raw(&self, table_def: TableDefinition<&str, &[u8]>, key: &str) -> anyhow::Result<()> {
+        let db = self.rw_db()?;
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(table_def)?;
+            table.remove(key)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn write_settings_json_key_locked(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let path = self.data_dir.join("settings.json");
+        let mut root = if path.exists() {
+            let raw = fs::read(&path)?;
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
+        root.insert(key.to_owned(), value);
+
+        let pretty = serde_json::to_vec_pretty(&root)?;
+        let tmp_path = self.data_dir.join("settings.json.tmp");
+        fs::write(&tmp_path, pretty)?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    }
+
+    /// Imports settings, torrents, and viewed progress from Go TorrServer `config.db` (`bbolt`).
+    pub fn import_bbolt_file(&self, path: &Path) -> anyhow::Result<bbolt::ImportStats> {
+        let bytes = fs::read(path)
+            .with_context(|| format!("failed to read legacy config.db at {}", path.display()))?;
+        self.import_bbolt_bytes(&bytes)
+    }
+
+    /// Imports parsed Go TorrServer `config.db` bytes in a single atomic transaction.
+    pub fn import_bbolt_bytes(&self, bytes: &[u8]) -> anyhow::Result<bbolt::ImportStats> {
+        if self.read_only {
+            bail!("read-only DB mode");
+        }
+        let parsed = bbolt::parse_bbolt_torrserver_db(bytes)?;
+        let db = self.rw_db()?;
+        let _guard = self.json_lock.lock();
+        let write_txn = db.begin_write()?;
+        let mut stats = bbolt::ImportStats::default();
+
+        {
+            if let Some(ref sets) = parsed.settings {
+                let mut settings_tbl = write_txn.open_table(SETTINGS_TABLE)?;
+                let encoded = serde_json::to_vec(sets)?;
+                settings_tbl.insert(SETTINGS_KEY_BITTORR, encoded.as_slice())?;
+                stats.imported_settings = true;
+            }
+
+            {
+                let mut torrents_tbl = write_txn.open_table(TORRENTS_TABLE)?;
+                for rec in &parsed.torrents {
+                    let encoded = serde_json::to_vec(rec)?;
+                    torrents_tbl.insert(rec.hash.as_str(), encoded.as_slice())?;
+                    stats.imported_torrents += 1;
+                }
+            }
+
+            {
+                let mut viewed_tbl = write_txn.open_table(VIEWED_TABLE)?;
+                let mut grouped: BTreeMap<String, BTreeMap<i32, f64>> = BTreeMap::new();
+                for v in &parsed.viewed {
+                    grouped
+                        .entry(v.hash.clone())
+                        .or_default()
+                        .insert(v.file_index, v.timecode);
+                    stats.imported_viewed += 1;
+                }
+                for (hash, incoming_map) in grouped {
+                    let mut merged = match viewed_tbl.get(hash.as_str())? {
+                        Some(guard) => serde_json::from_slice::<BTreeMap<i32, f64>>(guard.value())
+                            .unwrap_or_default(),
+                        None => BTreeMap::new(),
+                    };
+                    merged.extend(incoming_map);
+                    let encoded = serde_json::to_vec(&merged)?;
+                    viewed_tbl.insert(hash.as_str(), encoded.as_slice())?;
+                }
+            }
+        }
+
+        write_txn.commit()?;
+
+        if let Some(ref sets) = parsed.settings {
+            if sets.store_settings_in_json {
+                self.write_settings_json_key_locked("BitTorr", serde_json::to_value(sets)?)?;
+            } else {
+                let json_path = self.data_dir.join("settings.json");
+                if json_path.exists() {
+                    let _ = fs::remove_file(&json_path);
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+}
+
+fn collect_table_entries(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    for item in table.iter()? {
+        let (k, v) = item?;
+        entries.push((k.value().to_owned(), v.value().to_vec()));
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn settings_torrents_and_viewed_roundtrip() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+
+        let mut sets = db.load_btsets().expect("load defaults");
+        assert_eq!(sets.cache_size, 64 * 1024 * 1024);
+
+        sets.cache_size = 128 * 1024 * 1024;
+        sets.track_timecode = true;
+        db.save_btsets(&sets).expect("save btsets");
+
+        let reloaded = db.load_btsets().expect("reload btsets");
+        assert_eq!(reloaded.cache_size, 128 * 1024 * 1024);
+        assert!(reloaded.track_timecode);
+        assert!(dir.path().join("settings.json").exists());
+
+        let rec = TorrentDBRecord {
+            hash: "AABBCCDDEEFF00112233445566778899AABBCCDD".to_owned(),
+            title: "Movie".to_owned(),
+            category: "movie".to_owned(),
+            poster: String::new(),
+            data: String::new(),
+            timestamp: 100,
+            size: 2048,
+            trackers: vec!["udp://tracker.opentrackr.org:1337/announce".to_owned()],
+            info_bytes: bytes::Bytes::from_static(&[1, 2, 3]),
+        };
+        db.upsert_torrent(&rec).expect("upsert torrent");
+        let got = db
+            .get_torrent("aabbccddeeff00112233445566778899aabbccdd")
+            .expect("get torrent")
+            .expect("torrent exists");
+        assert_eq!(got.title, "Movie");
+        assert_eq!(db.list_torrents().expect("list").len(), 1);
+
+        db.set_viewed(&rec.hash, 1, 42.5, true).expect("set viewed");
+        db.set_viewed(&rec.hash, 2, 10.0, false).expect("set viewed 2");
+        let viewed = db.list_viewed(&rec.hash).expect("list viewed");
+        assert_eq!(viewed.len(), 2);
+        assert_eq!(viewed[0].timecode, 42.5);
+        assert_eq!(viewed[1].timecode, 0.0);
+
+        db.remove_viewed(&rec.hash, 1).expect("rem viewed 1");
+        assert_eq!(db.list_viewed(&rec.hash).expect("list viewed").len(), 1);
+        db.remove_viewed(&rec.hash, -1).expect("rem all viewed");
+        assert!(db.list_viewed(&rec.hash).expect("list viewed").is_empty());
+    }
+
+    #[test]
+    fn multithreaded_redb_transactions_are_safe() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let db_clone = db.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..25 {
+                    let hash = format!("{worker:08x}{i:032x}");
+                    let rec = TorrentDBRecord {
+                        hash: hash.clone(),
+                        title: format!("Item {worker}-{i}"),
+                        category: "tv".to_owned(),
+                        poster: String::new(),
+                        data: String::new(),
+                        timestamp: (worker * 100 + i) as i64,
+                        size: 1024,
+                        trackers: vec![],
+                        info_bytes: bytes::Bytes::new(),
+                    };
+                    db_clone.upsert_torrent(&rec).expect("concurrent upsert");
+                    db_clone
+                        .set_viewed(&hash, 1, i as f64, true)
+                        .expect("concurrent viewed");
+                    let _ = db_clone.list_torrents().expect("concurrent list");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        assert_eq!(db.list_torrents().expect("final list").len(), 200);
+        assert_eq!(db.list_viewed("").expect("all viewed").len(), 200);
+    }
+
+    #[test]
+    fn save_btsets_deletes_stale_settings_json_when_disabled() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+        let json_path = dir.path().join("settings.json");
+
+        let mut sets = BTSets {
+            store_settings_in_json: true,
+            cache_size: 128 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        db.save_btsets(&sets).expect("save with json enabled");
+        assert!(json_path.exists());
+
+        sets.store_settings_in_json = false;
+        sets.cache_size = 32 * 1024 * 1024;
+        db.save_btsets(&sets).expect("save with json disabled");
+        assert!(!json_path.exists());
+
+        drop(db);
+        let reopened = TorrDb::open(dir.path(), false).expect("reopen redb");
+        let loaded = reopened.load_btsets().expect("reload btsets");
+        assert!(!loaded.store_settings_in_json);
+        assert_eq!(loaded.cache_size, 32 * 1024 * 1024);
+    }
+}
