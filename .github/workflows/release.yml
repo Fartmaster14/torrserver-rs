@@ -1,0 +1,282 @@
+name: Build & Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  web-ui:
+    name: Build Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: npm ci
+        working-directory: web-ui
+        run: npm ci
+
+      - name: tsc + vite build
+        working-directory: web-ui
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web-ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: ${{ matrix.artifact }}
+    needs: web-ui
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: torrserver-rs-windows-amd64.exe
+            bin: torrserver-rs.exe
+            builder: cargo
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: torrserver-rs-linux-amd64
+            bin: torrserver-rs
+            builder: zigbuild
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            artifact: torrserver-rs-linux-arm64
+            bin: torrserver-rs
+            builder: zigbuild
+          - os: ubuntu-latest
+            target: armv7-unknown-linux-musleabihf
+            artifact: torrserver-rs-linux-armv7
+            bin: torrserver-rs
+            builder: zigbuild
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web-ui/dist
+
+      - name: Install Zig
+        if: matrix.builder == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+
+      - name: Install cargo-zigbuild
+        if: matrix.builder == 'zigbuild'
+        run: cargo install cargo-zigbuild --locked
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.builder }}" = "zigbuild" ]; then
+            cargo zigbuild --release --locked --bin torrserver-rs --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked --bin torrserver-rs --target "${{ matrix.target }}"
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 7
+
+  android-sdk:
+    name: Android SDK (UniFFI)
+    needs: web-ui
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-sdk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web-ui/dist
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+          add-to-path: false
+
+      - name: Export NDK environment
+        run: |
+          echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libtorrserver_core.so
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -P 24 \
+            -o dist/android/jniLibs \
+            build -p torrserver-android --lib --profile android-release --locked
+
+      - name: Verify 16 KB ELF alignment
+        run: |
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SO="dist/android/jniLibs/arm64-v8a/libtorrserver_core.so"
+          "$READELF" -l "$SO"
+          "$READELF" -l "$SO" | awk '
+            /^[[:space:]]*LOAD[[:space:]]/ {
+              if ($NF != "0x4000") { print "Unaligned LOAD segment: " $0; exit 1 }
+            }
+          '
+          echo "arm64-v8a: all LOAD segments are 16 KB aligned"
+
+      - name: Generate UniFFI Kotlin bindings
+        run: |
+          mkdir -p dist/android/kotlin
+          RLIB="target/aarch64-linux-android/android-release/libtorrserver_core.rlib"
+          SO="dist/android/jniLibs/arm64-v8a/libtorrserver_core.so"
+          LIB="$RLIB"
+          [ -f "$LIB" ] || LIB="$SO"
+          cargo run -p torrserver-android --bin uniffi-bindgen --locked -- \
+            generate --library "$LIB" --language kotlin --out-dir dist/android/kotlin
+
+      - name: Normalize generated Kotlin
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          for path in pathlib.Path("dist/android/kotlin").rglob("*.kt"):
+              text = path.read_text(encoding="utf-8")
+              fixed = re.sub(r'(FfiConverterCallbackInterface<[^>]+>\(\))\s+(fun\s+)', '\\1\r\n\r\n\\2', text)
+              if fixed != text:
+                  path.write_bytes(fixed.encode("utf-8"))
+          PY
+
+      - name: Verify Kotlin API surface
+        run: |
+          KT="dist/android/kotlin/uniffi/torrserver_core/torrserver_core.kt"
+          test -f "$KT"
+          for sym in startServer stopServer isServerRunning getServerVersion FfiServerConfig ServerLifecycleCallback; do
+            grep -q "$sym" "$KT" || { echo "Missing $sym in $KT"; exit 1; }
+          done
+
+      - name: Write metadata.json
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, pathlib, re, subprocess
+          root = pathlib.Path(".")
+          out = root / "dist" / "android"
+          jni = out / "jniLibs"
+          abis = sorted(p.name for p in jni.iterdir() if p.is_dir())
+          sha = {abi: hashlib.sha256((jni / abi / "libtorrserver_core.so").read_bytes()).hexdigest() for abi in abis}
+          manifest = (root / "crates" / "torrserver-android" / "Cargo.toml").read_text(encoding="utf-8")
+          version = re.search(r'^version\s*=\s*"([^"]+)"', manifest, re.M).group(1)
+          commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+          metadata = {
+              "version": version,
+              "git_commit": commit,
+              "profile": "android-release",
+              "api_level": 24,
+              "page_size_bytes": 16384,
+              "abis": abis,
+              "sha256": sha,
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          (out / "metadata.json").write_text(json.dumps(metadata, indent=4) + "\n", encoding="utf-8")
+          PY
+
+      - name: Package SDK archive
+        run: |
+          cd dist/android
+          zip -r ../torrserver-android-sdk.zip jniLibs kotlin metadata.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torrserver-android-sdk.zip
+          path: dist/torrserver-android-sdk.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, android-sdk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: torrserver-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          for f in torrserver-rs-linux-amd64 torrserver-rs-linux-arm64 torrserver-rs-linux-armv7 torrserver-rs-windows-amd64.exe torrserver-android-sdk.zip; do
+            test -f "$f" || { echo "Missing release asset: $f"; exit 1; }
+          done
+          sha256sum torrserver-rs-* torrserver-android-sdk.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+            install.sh
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
