@@ -169,13 +169,21 @@ async fn shutdown_with_reason(
     handle_shutdown(state, reason.trim_matches('/'))
 }
 
-fn handle_shutdown(state: AppState, _reason: &str) -> Result<StatusCode, AppError> {
+fn handle_shutdown(state: AppState, reason: &str) -> Result<StatusCode, AppError> {
     if state.config.read_only {
         return Err(AppError::forbidden("read-only DB mode"));
     }
+    if !reason.is_empty() {
+        *state.shutdown_reason.lock() = Some(reason.to_owned());
+    }
+    let delay = if state.config.embedded_android {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_secs(1)
+    };
     let tx = state.shutdown_tx;
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(delay).await;
         let _ = tx.send(ShutdownAction::Stop);
     });
     Ok(StatusCode::OK)
@@ -190,6 +198,21 @@ async fn handle_restart(
         return Err(AppError::forbidden("read-only DB mode"));
     }
     ensure_loopback_when_unauthed(&state, &headers, peer_ip.and_then(|p| p.0.0))?;
+    if state.config.embedded_android {
+        let sets = state.settings.read().clone();
+        state
+            .engine
+            .force_hot_restart()
+            .await
+            .map_err(|err| AppError::internal(format!("embedded hot restart failed: {err:#}")))?;
+        if let Err(err) = state.tls.apply_settings(&sets).await {
+            tracing::warn!(error = %err, "failed to refresh TLS during embedded hot restart");
+        }
+        return Ok(Json(json!({
+            "status": "restarted",
+            "mode": "embedded_hot_restart"
+        })));
+    }
     let tx = state.shutdown_tx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -954,6 +977,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init state");
 
@@ -1710,6 +1734,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("state");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1789,6 +1814,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init state");
         let _ = state.engine.ensure_session().await.expect("start session");
@@ -1860,6 +1886,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("state");
 
@@ -1936,6 +1963,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init state");
         let _ = state.engine.ensure_session().await.expect("start session");
@@ -2225,6 +2253,7 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init state");
         let app = build_router(state.clone());
@@ -2415,6 +2444,7 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init L3 zero");
         assert_eq!(state_zero.settings.read().ssl_port, 0);
@@ -2441,6 +2471,7 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init L3 default 8091");
         assert_eq!(state_def.settings.read().ssl_port, 8091);
@@ -2467,6 +2498,7 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             ssl_ips: vec!["0.0.0.0".to_owned()],
             ssl_only: true,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init M4");
         assert!(
@@ -2643,5 +2675,75 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             .await
             .expect("unauth GET /update/check");
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn embedded_android_restart_shutdown_and_update_behave_safely() {
+        let dir = TempDir::new().expect("temp dir");
+        let (state, mut rx) = AppState::initialize(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: true,
+        })
+        .expect("init embedded state");
+        let shutdown_reason = std::sync::Arc::clone(&state.shutdown_reason);
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let apply_resp = client
+            .post(format!("http://{addr}/update/apply"))
+            .send()
+            .await
+            .expect("POST /update/apply");
+        assert_eq!(apply_resp.status(), StatusCode::BAD_REQUEST);
+
+        let restart_resp = client
+            .post(format!("http://{addr}/restart"))
+            .send()
+            .await
+            .expect("POST /restart");
+        assert_eq!(restart_resp.status(), StatusCode::OK);
+        let rbody: Value = restart_resp.json().await.expect("restart json");
+        assert_eq!(rbody.get("status").and_then(Value::as_str), Some("restarted"));
+        assert_eq!(*rx.borrow(), crate::state::ShutdownAction::None);
+
+        let shutdown_resp = client
+            .get(format!("http://{addr}/shutdown/ui_stop"))
+            .send()
+            .await
+            .expect("GET /shutdown/ui_stop");
+        assert_eq!(shutdown_resp.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(3), rx.changed())
+            .await
+            .expect("shutdown watch timeout")
+            .expect("watch open");
+        assert_eq!(*rx.borrow(), crate::state::ShutdownAction::Stop);
+        assert_eq!(shutdown_reason.lock().as_deref(), Some("ui_stop"));
     }
 }

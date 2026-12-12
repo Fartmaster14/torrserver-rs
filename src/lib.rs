@@ -9,6 +9,7 @@ pub mod error;
 pub mod models;
 pub mod net_guard;
 pub mod posters;
+pub mod server;
 pub mod state;
 pub mod storage;
 pub mod tls;

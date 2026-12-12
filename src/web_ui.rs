@@ -194,6 +194,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init");
 
@@ -267,6 +268,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init2");
 
@@ -307,6 +309,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init3");
         let app3 = build_router(state3);

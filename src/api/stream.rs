@@ -661,6 +661,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("open db");
         let settings = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -688,8 +689,13 @@ mod tests {
             auth_rate_limit: crate::auth::AuthRateLimiter::default(),
             engine,
             tls: crate::tls::TlsServerManager::default(),
-            updater: crate::updater::UpdateManager::new(config.exe_path.clone(), config.read_only),
+            updater: crate::updater::UpdateManager::new(
+                config.exe_path.clone(),
+                config.read_only,
+                config.embedded_android,
+            ),
             shutdown_tx,
+            shutdown_reason: Arc::new(parking_lot::Mutex::new(None)),
         };
 
         let app = build_router(state.clone());

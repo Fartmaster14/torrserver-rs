@@ -1,0 +1,29 @@
+[package]
+name = "torrserver-android"
+version = "0.1.0"
+edition = "2024"
+description = "UniFFI Android cdylib wrapper for torrserver-rs"
+
+[lib]
+name = "torrserver_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+tokio-util = { version = "0.7" }
+torrserver-rs = { path = "../.." }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+uniffi = { version = "0.33", features = ["cli"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tracing-android = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -897,8 +897,32 @@ impl TorrEngine {
             return Ok(());
         }
 
+        self.restart_session_locked(&latest_sets, new_fp, changed_fields)
+            .await
+    }
+
+    /// Unconditionally hot-restarts the internal `librqbit` session without restarting the process.
+    pub async fn force_hot_restart(&self) -> anyhow::Result<()> {
+        let _guard = self.inner.session_init_lock.lock().await;
+        if self.inner.session.read().is_none() {
+            *self.inner.applied_session_fp.write() = None;
+            return Ok(());
+        }
+        let latest_sets = self.inner.settings.read().clone();
+        let new_fp =
+            SessionNetworkFingerprint::from_config_and_sets(&self.inner.config, &latest_sets);
+        self.restart_session_locked(&latest_sets, new_fp, vec!["manual_restart"])
+            .await
+    }
+
+    async fn restart_session_locked(
+        &self,
+        latest_sets: &BTSets,
+        new_fp: SessionNetworkFingerprint,
+        changed_fields: Vec<&'static str>,
+    ) -> anyhow::Result<()> {
         if latest_sets.use_disk {
-            validate_torrents_save_path(&latest_sets).await?;
+            validate_torrents_save_path(latest_sets).await?;
         }
 
         let new_gen = self
@@ -933,7 +957,7 @@ impl TorrEngine {
 
         *crate::state::upnp_telemetry().write() = crate::state::UpnpRuntimeStatus::default();
 
-        let new_sess = self.create_session_with_options(&latest_sets, 5).await?;
+        let new_sess = self.create_session_with_options(latest_sets, 5).await?;
         *self.inner.session.write() = Some(Arc::clone(&new_sess));
         *self.inner.applied_session_fp.write() = Some(new_fp);
 
@@ -3471,6 +3495,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets = db.load_btsets().expect("sets");
@@ -3551,6 +3576,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
 
         let (torrent_bytes, expected_hash) =
@@ -3613,6 +3639,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -3692,6 +3719,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -3731,6 +3759,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db2 = TorrDb::open(dir2.path(), false).expect("db2");
         let sets_lock2 = Arc::new(RwLock::new(db2.load_btsets().expect("sets2")));
@@ -3763,6 +3792,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut sets = db.load_btsets().expect("sets");
@@ -3863,6 +3893,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut sets = db.load_btsets().expect("sets");
@@ -3976,6 +4007,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4037,6 +4069,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4091,6 +4124,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4167,6 +4201,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut init_sets = db.load_btsets().expect("sets");
@@ -4216,6 +4251,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4310,6 +4346,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut sets = db.load_btsets().expect("sets");
@@ -4356,6 +4393,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut sets = db.load_btsets().expect("sets");
@@ -4469,6 +4507,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let mut sets = db.load_btsets().expect("sets");
@@ -4534,6 +4573,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4624,6 +4664,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4692,6 +4733,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4776,6 +4818,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -4888,6 +4931,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -5002,6 +5046,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -5139,6 +5184,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -5215,6 +5261,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
@@ -5293,6 +5340,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));

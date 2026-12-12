@@ -281,6 +281,7 @@ mod tests {
             ssl_ips: vec![],
             ssl_only: false,
             exe_path: None,
+            embedded_android: false,
         })
         .expect("init");
         // Keep CI/test isolated from DHT

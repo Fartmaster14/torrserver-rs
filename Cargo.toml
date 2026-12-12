@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/torrserver-android"]
+resolver = "2"
+
 [package]
 name = "torrserver-rs"
 version = "0.1.0"
@@ -71,3 +75,11 @@ opt-level = 3
 
 [profile.release.package.sha2]
 opt-level = 3
+
+[profile.android-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+opt-level = "s"   # минимальный размер .so для медленного eMMC ТВ-приставок
+strip = "symbols"
+panic = "abort"

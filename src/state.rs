@@ -136,6 +136,7 @@ pub struct AppConfig {
     pub ssl_ips: Vec<String>,
     pub ssl_only: bool,
     pub exe_path: Option<PathBuf>,
+    pub embedded_android: bool,
 }
 
 impl From<&Args> for AppConfig {
@@ -159,6 +160,7 @@ impl From<&Args> for AppConfig {
             ssl_ips: args.ssl_ips.clone(),
             ssl_only: args.ssl_only,
             exe_path: std::env::current_exe().ok(),
+            embedded_android: false,
         }
     }
 }
@@ -190,6 +192,7 @@ pub struct AppState {
     pub tls: TlsServerManager,
     pub updater: UpdateManager,
     pub shutdown_tx: watch::Sender<ShutdownAction>,
+    pub shutdown_reason: Arc<Mutex<Option<String>>>,
 }
 
 const POSTER_SEARCH_RATE_LIMIT_PER_MIN: u32 = 20;
@@ -236,7 +239,11 @@ impl AppState {
             http_listen_port,
             config.ssl_only,
         );
-        let updater = UpdateManager::new(config.exe_path.clone(), config.read_only);
+        let updater = UpdateManager::new(
+            config.exe_path.clone(),
+            config.read_only,
+            config.embedded_android,
+        );
         let config_arc = Arc::new(config);
         let engine = TorrEngine::new(Arc::clone(&config_arc), db.clone(), Arc::clone(&settings))?;
         let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownAction::None);
@@ -254,6 +261,7 @@ impl AppState {
                 tls,
                 updater,
                 shutdown_tx,
+                shutdown_reason: Arc::new(Mutex::new(None)),
             },
             shutdown_rx,
         ))

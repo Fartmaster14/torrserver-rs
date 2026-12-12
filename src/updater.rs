@@ -234,11 +234,25 @@ pub fn parse_sha256sums(raw: &str, asset_name: &str) -> anyhow::Result<[u8; 32]>
     bail!("SHA256SUMS.txt does not contain checksum for {asset_name}")
 }
 
+pub const EMBEDDED_ANDROID_UPDATE_REASON: &str = "Embedded Android build updates via APK";
+
 /// Checks whether this running instance can atomically replace its own executable.
 pub fn check_self_update_capability(
     exe_path: Option<&Path>,
     read_only: bool,
 ) -> (bool, Option<String>) {
+    check_self_update_capability_for(exe_path, read_only, false)
+}
+
+/// Checks self-update capability, disabling in-place updates for embedded Android builds.
+pub fn check_self_update_capability_for(
+    exe_path: Option<&Path>,
+    read_only: bool,
+    embedded_android: bool,
+) -> (bool, Option<String>) {
+    if embedded_android {
+        return (false, Some(EMBEDDED_ANDROID_UPDATE_REASON.to_owned()));
+    }
     if read_only {
         return (false, Some("Read-only mode (--rdb) is active".to_owned()));
     }
@@ -323,16 +337,18 @@ struct GitHubRelease {
 pub struct UpdateManager {
     exe_path: Option<PathBuf>,
     read_only: bool,
+    embedded_android: bool,
     self_update_capability: Arc<OnceLock<(bool, Option<String>)>>,
     cache: Arc<Mutex<Option<(Instant, UpdateCheckResult)>>>,
     apply_in_progress: Arc<AtomicBool>,
 }
 
 impl UpdateManager {
-    pub fn new(exe_path: Option<PathBuf>, read_only: bool) -> Self {
+    pub fn new(exe_path: Option<PathBuf>, read_only: bool, embedded_android: bool) -> Self {
         Self {
             exe_path,
             read_only,
+            embedded_android,
             self_update_capability: Arc::new(OnceLock::new()),
             cache: Arc::new(Mutex::new(None)),
             apply_in_progress: Arc::new(AtomicBool::new(false)),
@@ -371,7 +387,13 @@ impl UpdateManager {
 
         let (can_self_update, self_update_reason) = self
             .self_update_capability
-            .get_or_init(|| check_self_update_capability(self.exe_path.as_deref(), self.read_only))
+            .get_or_init(|| {
+                check_self_update_capability_for(
+                    self.exe_path.as_deref(),
+                    self.read_only,
+                    self.embedded_android,
+                )
+            })
             .clone();
 
         let result = UpdateCheckResult {
@@ -409,8 +431,11 @@ impl UpdateManager {
         }
         let _apply_guard = ApplyGuard(Arc::clone(&self.apply_in_progress));
 
-        let (can_self_update, reason) =
-            check_self_update_capability(self.exe_path.as_deref(), self.read_only);
+        let (can_self_update, reason) = check_self_update_capability_for(
+            self.exe_path.as_deref(),
+            self.read_only,
+            self.embedded_android,
+        );
         if !can_self_update {
             return Err(UpdateApplyError::BadRequest(
                 reason.unwrap_or_else(|| "self-update is disabled".to_owned()),
@@ -787,6 +812,22 @@ mod tests {
             let (ok, reason) = check_self_update_capability(Some(&fake_exe), false);
             assert!(ok, "expected writable dir ok, got {reason:?}");
             assert!(reason.is_none());
+        }
+
+        let (emb_ok, emb_reason) = check_self_update_capability_for(Some(&fake_exe), false, true);
+        assert!(!emb_ok);
+        assert_eq!(emb_reason.as_deref(), Some(EMBEDDED_ANDROID_UPDATE_REASON));
+    }
+
+    #[tokio::test]
+    async fn embedded_android_apply_update_returns_bad_request() {
+        let mgr = UpdateManager::new(None, false, true);
+        let (tx, _rx) = watch::channel(ShutdownAction::None);
+        match mgr.apply_update(tx).await {
+            Err(UpdateApplyError::BadRequest(msg)) => {
+                assert_eq!(msg, EMBEDDED_ANDROID_UPDATE_REASON);
+            }
+            other => panic!("expected BadRequest for embedded Android update, got {other:?}"),
         }
     }
 }
