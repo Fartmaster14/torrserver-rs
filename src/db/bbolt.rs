@@ -261,9 +261,7 @@ fn collect_leaf_entries<'a>(
                 .ok()
                 .and_then(|p| p.checked_mul(page_size))
                 .context("bbolt page offset overflow")?;
-            let child_slice = data
-                .get(child_off..)
-                .context("bbolt child page past EOF")?;
+            let child_slice = data.get(child_off..).context("bbolt child page past EOF")?;
             collect_leaf_entries(
                 data,
                 page_size,
@@ -360,7 +358,9 @@ fn read_bucket<'a>(
 }
 
 fn normalize_info_hash(key_bytes: &[u8], fallback: Option<&Value>) -> Option<String> {
-    let key = String::from_utf8_lossy(key_bytes).trim().to_ascii_lowercase();
+    let key = String::from_utf8_lossy(key_bytes)
+        .trim()
+        .to_ascii_lowercase();
     if key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(key);
     }
@@ -516,6 +516,50 @@ pub fn parse_bbolt_torrserver_db(data: &[u8]) -> anyhow::Result<BboltImportData>
 }
 
 #[cfg(test)]
+pub(crate) fn build_test_bbolt_with_settings(settings_json: &[u8]) -> Vec<u8> {
+    let ps = 4096usize;
+    let build_leaf = |pgid: u64, entries: &[(u32, &[u8], &[u8])]| -> Vec<u8> {
+        let header_and_elems = PAGE_HEADER_SIZE + entries.len() * LEAF_ELEM_SIZE;
+        let mut page = vec![0u8; header_and_elems];
+        page[0..8].copy_from_slice(&pgid.to_le_bytes());
+        page[8..10].copy_from_slice(&FLAG_LEAF.to_le_bytes());
+        page[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (i, (flags, k, v)) in entries.iter().enumerate() {
+            let elem_off = PAGE_HEADER_SIZE + i * LEAF_ELEM_SIZE;
+            let kv_abs_off = page.len();
+            let pos = (kv_abs_off - elem_off) as u32;
+            page[elem_off..elem_off + 4].copy_from_slice(&flags.to_le_bytes());
+            page[elem_off + 4..elem_off + 8].copy_from_slice(&pos.to_le_bytes());
+            page[elem_off + 8..elem_off + 12].copy_from_slice(&(k.len() as u32).to_le_bytes());
+            page[elem_off + 12..elem_off + 16].copy_from_slice(&(v.len() as u32).to_le_bytes());
+            page.extend_from_slice(k);
+            page.extend_from_slice(v);
+        }
+        page
+    };
+    let mut settings_inline = vec![0u8; BUCKET_HEADER_SIZE];
+    settings_inline.extend_from_slice(&build_leaf(0, &[(0, b"BitTorr", settings_json)]));
+    let root_leaf = build_leaf(2, &[(LEAF_BUCKET_FLAG, b"Settings", &settings_inline)]);
+    let total_pgid = 3u64;
+    let mut db = vec![0u8; total_pgid as usize * ps];
+    for (id, txid) in [(0u64, 10u64), (1u64, 11u64)] {
+        let page = &mut db[id as usize * ps..(id as usize + 1) * ps];
+        page[0..8].copy_from_slice(&id.to_le_bytes());
+        page[8..10].copy_from_slice(&FLAG_META.to_le_bytes());
+        page[META_OFFSET..META_OFFSET + 4].copy_from_slice(&META_MAGIC.to_le_bytes());
+        page[META_OFFSET + 4..META_OFFSET + 8].copy_from_slice(&META_VERSION.to_le_bytes());
+        page[META_OFFSET + 8..META_OFFSET + 12].copy_from_slice(&(ps as u32).to_le_bytes());
+        page[META_OFFSET + 16..META_OFFSET + 24].copy_from_slice(&2u64.to_le_bytes());
+        page[META_OFFSET + 40..META_OFFSET + 48].copy_from_slice(&total_pgid.to_le_bytes());
+        page[META_OFFSET + 48..META_OFFSET + 56].copy_from_slice(&txid.to_le_bytes());
+        let sum = fnv1a_64(&page[META_OFFSET..META_OFFSET + META_HASHABLE_LEN]);
+        page[META_OFFSET + 56..META_OFFSET + 64].copy_from_slice(&sum.to_le_bytes());
+    }
+    db[2 * ps..2 * ps + root_leaf.len()].copy_from_slice(&root_leaf);
+    db
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -564,7 +608,7 @@ mod tests {
     fn parses_synthetic_bbolt_with_inline_and_paged_buckets() {
         let ps = 4096usize;
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        let settings_json = br#"{"CacheSize":134217728,"PreloadCache":25,"EnableIPv6":false}"#;
+        let settings_json = br#"{"CacheSize":134217728,"PreloadCache":25,"EnableIPv6":false,"TorznabUrls":[{"Host":"x","CatType":""}]}"#;
         let torrent_json = br#"{"DisplayName":"SpecName","title":"Go Movie","category":"movie","poster":"https://img/p.jpg","timestamp":1700000123,"size":2048,"Trackers":[["udp://t1:6969"],["http://t2/announce"]],"InfoBytes":"AQIDBA==","InfoHash":"0123456789abcdef0123456789abcdef01234567"}"#;
         let viewed_json = br#"{"1":42.5,"2":{}}"#;
 
@@ -596,6 +640,12 @@ mod tests {
         let sets = parsed.settings.expect("settings imported");
         assert_eq!(sets.cache_size, 134_217_728);
         assert_eq!(sets.preload_cache, 25);
+        assert_eq!(sets.torznab_urls.len(), 1);
+        assert_eq!(sets.torznab_urls[0].host, "x");
+        assert_eq!(
+            sets.torznab_urls[0].cat_type,
+            crate::models::CategoryType::Default
+        );
 
         assert_eq!(parsed.torrents.len(), 1);
         let t = &parsed.torrents[0];

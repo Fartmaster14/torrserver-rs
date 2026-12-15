@@ -54,6 +54,10 @@ pub fn upnp_telemetry() -> &'static RwLock<UpnpRuntimeStatus> {
     &UPNP_TELEMETRY
 }
 
+pub fn reset_upnp_telemetry() {
+    *UPNP_TELEMETRY.write() = UpnpRuntimeStatus::default();
+}
+
 pub type LogReloadHandle = reload::Handle<EnvFilter, Registry>;
 static LOG_RELOAD_HANDLE: OnceLock<LogReloadHandle> = OnceLock::new();
 
@@ -191,6 +195,7 @@ pub struct AppState {
     pub engine: TorrEngine,
     pub tls: TlsServerManager,
     pub updater: UpdateManager,
+    pub settings_op_lock: Arc<tokio::sync::Mutex<()>>,
     pub shutdown_tx: watch::Sender<ShutdownAction>,
     pub shutdown_reason: Arc<Mutex<Option<String>>>,
 }
@@ -232,7 +237,10 @@ impl AppState {
         let settings = Arc::new(RwLock::new(initial_sets));
         let waf = Arc::new(RwLock::new(CompiledWaf::from_lists(initial_waf)));
         let viewed_cache = Arc::new(RwLock::new(initial_viewed));
-        let auth = Arc::new(RwLock::new(AuthStore::load(&config.data_dir, config.http_auth)?));
+        let auth = Arc::new(RwLock::new(AuthStore::load(
+            &config.data_dir,
+            config.http_auth,
+        )?));
         let http_listen_port = if config.ssl_only { 0 } else { config.port };
         let tls = TlsServerManager::new(
             config.effective_tls_ips().to_vec(),
@@ -260,6 +268,7 @@ impl AppState {
                 engine,
                 tls,
                 updater,
+                settings_op_lock: Arc::new(tokio::sync::Mutex::new(())),
                 shutdown_tx,
                 shutdown_reason: Arc::new(Mutex::new(None)),
             },
@@ -276,7 +285,9 @@ impl AppState {
         let now = Instant::now();
         let mut guard = self.poster_rate_limit.lock();
         if guard.len() > 256 {
-            guard.retain(|_, (started, _)| now.saturating_duration_since(*started) < POSTER_SEARCH_RATE_WINDOW);
+            guard.retain(|_, (started, _)| {
+                now.saturating_duration_since(*started) < POSTER_SEARCH_RATE_WINDOW
+            });
         }
         let entry = guard.entry(key).or_insert((now, 0));
         if now.saturating_duration_since(entry.0) >= POSTER_SEARCH_RATE_WINDOW {
@@ -340,6 +351,23 @@ impl AppState {
             .entry(key)
             .or_default()
             .insert(file_index, tc);
+    }
+
+    pub fn set_viewed_cached_if_absent(
+        &self,
+        hash: &str,
+        file_index: i32,
+        timecode: f64,
+        track_timecode: bool,
+    ) {
+        let key = hash.to_ascii_lowercase();
+        let tc = if track_timecode { timecode } else { 0.0 };
+        self.viewed_cache
+            .write()
+            .entry(key)
+            .or_default()
+            .entry(file_index)
+            .or_insert(tc);
     }
 
     pub fn remove_viewed_cached(&self, hash: &str, file_index: i32) {

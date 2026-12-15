@@ -93,9 +93,7 @@ pub async fn validate_public_http_url(raw: &str) -> anyhow::Result<ValidatedHttp
         .filter(|h| !h.is_empty())
         .context("URL missing host")?
         .to_owned();
-    let port = parsed
-        .port_or_known_default()
-        .context("URL missing port")?;
+    let port = parsed.port_or_known_default().context("URL missing port")?;
 
     let host_clean = host_str
         .strip_prefix('[')

@@ -103,9 +103,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use torrserver_rs::{
-        server::wait_for_shutdown,
-        state::ShutdownAction,
-        tls::resolve_bind_addrs,
+        server::wait_for_shutdown, state::ShutdownAction, tls::resolve_bind_addrs,
     };
 
     #[test]
@@ -118,11 +116,8 @@ mod tests {
         assert_eq!(custom.len(), 2);
         assert_eq!(custom[0].port(), 9000);
 
-        let dedup = resolve_bind_addrs(
-            &["127.0.0.1".to_owned(), "127.0.0.1".to_owned()],
-            8090,
-        )
-        .expect("dedup ips");
+        let dedup = resolve_bind_addrs(&["127.0.0.1".to_owned(), "127.0.0.1".to_owned()], 8090)
+            .expect("dedup ips");
         assert_eq!(dedup.len(), 1);
 
         let err = resolve_bind_addrs(&["not-an-ip".to_owned()], 8090).expect_err("invalid ip");

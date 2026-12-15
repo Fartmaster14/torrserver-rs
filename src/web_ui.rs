@@ -156,7 +156,10 @@ fn build_asset_response(path: &str, bytes: Vec<u8>) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
 
     (StatusCode::OK, headers, Body::from(bytes)).into_response()
 }
@@ -238,8 +241,11 @@ mod tests {
 
         // Now verify --web-dir override and auth protection
         let custom_web = TempDir::new().expect("web dir");
-        std::fs::write(custom_web.path().join("index.html"), "<h1>Custom Dev UI</h1>")
-            .expect("write custom index");
+        std::fs::write(
+            custom_web.path().join("index.html"),
+            "<h1>Custom Dev UI</h1>",
+        )
+        .expect("write custom index");
 
         let data2 = TempDir::new().expect("data2");
         let mut accs = HashMap::new();
@@ -324,8 +330,14 @@ mod tests {
             "/restart/nonexistent",
             "/update/nonexistent",
         ] {
-            let resp = reqwest::get(format!("http://{a3}{p}")).await.expect("probe 404");
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {p} must return 404");
+            let resp = reqwest::get(format!("http://{a3}{p}"))
+                .await
+                .expect("probe 404");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "path {p} must return 404"
+            );
         }
     }
 }

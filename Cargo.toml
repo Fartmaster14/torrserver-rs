@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/torrserver-android"]
+default-members = [".", "crates/torrserver-android"]
 resolver = "2"
 
 [package]

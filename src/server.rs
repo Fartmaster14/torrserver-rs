@@ -21,8 +21,7 @@ use crate::{
     api::build_router,
     cli::Args,
     state::{
-        AppConfig, AppState, SERVER_VERSION, ShutdownAction, apply_debug_logging,
-        upnp_telemetry,
+        AppConfig, AppState, SERVER_VERSION, ShutdownAction, apply_debug_logging, upnp_telemetry,
     },
     tls::{TlsServerManager, resolve_bind_addrs},
 };
@@ -137,6 +136,7 @@ impl BoundEmbeddedServer {
     /// Initializes `AppState` and binds `bind_addr` synchronously before returning so FFI callers
     /// know immediately if port binding or DB initialization failed.
     pub async fn bind(config: AppConfig, bind_addr: SocketAddr) -> anyhow::Result<Self> {
+        crate::state::reset_upnp_telemetry();
         let (state, shutdown_rx) = AppState::initialize(config)?;
         apply_debug_logging(state.settings.read().enable_debug);
         let listener = TcpListener::bind(bind_addr)
@@ -151,17 +151,17 @@ impl BoundEmbeddedServer {
         })
     }
 
-    pub async fn serve_until_shutdown(
-        self,
-        cancel: CancellationToken,
-    ) -> EmbeddedShutdownOutcome {
+    pub async fn serve_until_shutdown(self, cancel: CancellationToken) -> EmbeddedShutdownOutcome {
         let BoundEmbeddedServer {
             state,
             mut shutdown_rx,
             listener,
         } = self;
 
-        let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(state.config.port);
+        let local_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(state.config.port);
         let engine_for_start = state.engine.clone();
         let engine_for_shutdown = state.engine.clone();
         let tls_manager = state.tls.clone();
@@ -185,13 +185,7 @@ impl BoundEmbeddedServer {
         });
 
         if let Err(err) = tls_manager
-            .attach_and_start(
-                tls_ips,
-                local_port,
-                app,
-                shutdown_rx.clone(),
-                &initial_sets,
-            )
+            .attach_and_start(tls_ips, local_port, app, shutdown_rx.clone(), &initial_sets)
             .await
         {
             error!(error = %err, "failed to start embedded HTTPS/TLS listener");
@@ -234,18 +228,20 @@ impl BoundEmbeddedServer {
             }
         }
 
-        engine_for_shutdown.stop().await;
+        if tokio::time::timeout_at(drain_deadline, engine_for_shutdown.stop())
+            .await
+            .is_err()
+        {
+            info!("embedded engine stop timeout elapsed");
+        }
 
-        let reason = shutdown_reason
-            .lock()
-            .take()
-            .unwrap_or_else(|| {
-                if stopped_externally {
-                    "stopped".to_owned()
-                } else {
-                    "user".to_owned()
-                }
-            });
+        let reason = shutdown_reason.lock().take().unwrap_or_else(|| {
+            if stopped_externally {
+                "stopped".to_owned()
+            } else {
+                "user".to_owned()
+            }
+        });
         EmbeddedShutdownOutcome {
             stopped_externally,
             reason,
@@ -458,7 +454,9 @@ async fn initialize_state_with_retry(
         attempt += 1;
         match AppState::initialize(config.clone()) {
             Ok(pair) => return Ok(pair),
-            Err(err) if restarted && attempt < max_attempts && is_transient_restart_db_error(&err) => {
+            Err(err)
+                if restarted && attempt < max_attempts && is_transient_restart_db_error(&err) =>
+            {
                 tokio::time::sleep(RESTART_RETRY_DELAY).await;
             }
             Err(err) => return Err(err),
@@ -466,7 +464,10 @@ async fn initialize_state_with_retry(
     }
 }
 
-async fn bind_listener_with_retry(addr: SocketAddr, restarted: bool) -> std::io::Result<TcpListener> {
+async fn bind_listener_with_retry(
+    addr: SocketAddr,
+    restarted: bool,
+) -> std::io::Result<TcpListener> {
     let max_attempts = if restarted { RESTART_RETRY_ATTEMPTS } else { 1 };
     let mut attempt = 0usize;
     loop {
@@ -506,9 +507,7 @@ async fn attach_tls_with_retry(
         {
             Ok(()) => return Ok(()),
             Err(err)
-                if restarted
-                    && attempt < max_attempts
-                    && is_transient_tls_bind_error(&err) =>
+                if restarted && attempt < max_attempts && is_transient_tls_bind_error(&err) =>
             {
                 tokio::time::sleep(RESTART_RETRY_DELAY).await;
             }

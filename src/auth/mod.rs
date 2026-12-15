@@ -67,10 +67,7 @@ impl AuthRateLimiter {
                 None => now.saturating_duration_since(w.first_fail) < AUTH_FAIL_WINDOW,
             });
             while map.len() >= MAX_AUTH_RATE_LIMIT_ENTRIES {
-                let oldest_ip = map
-                    .iter()
-                    .min_by_key(|(_, w)| w.last_seen)
-                    .map(|(k, _)| *k);
+                let oldest_ip = map.iter().min_by_key(|(_, w)| w.last_seen).map(|(k, _)| *k);
                 if let Some(k) = oldest_ip {
                     map.remove(&k);
                 } else {
@@ -164,18 +161,11 @@ impl AuthStore {
     }
 
     fn load_strict(accs_path: &Path, http_auth: bool) -> anyhow::Result<Self> {
-        let raw = fs::read(accs_path).map_err(|err| {
-            anyhow::anyhow!(
-                "failed to read {}: {err}",
-                accs_path.display()
-            )
-        })?;
+        let raw = fs::read(accs_path)
+            .map_err(|err| anyhow::anyhow!("failed to read {}: {err}", accs_path.display()))?;
 
         let accounts: BTreeMap<String, String> = serde_json::from_slice(&raw).map_err(|err| {
-            anyhow::anyhow!(
-                "failed to parse {} JSON: {err}",
-                accs_path.display()
-            )
+            anyhow::anyhow!("failed to parse {} JSON: {err}", accs_path.display())
         })?;
 
         if http_auth && accounts.is_empty() {
@@ -195,8 +185,10 @@ impl AuthStore {
     }
 
     pub fn from_accounts(accounts: &HashMap<String, String>) -> Self {
-        let btree: BTreeMap<String, String> =
-            accounts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let btree: BTreeMap<String, String> = accounts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Self::from_btreemap(btree, true)
     }
 
@@ -289,13 +281,17 @@ impl AuthStore {
     ) -> Result<Self, AuthMutationError> {
         let user = username.trim();
         if user.is_empty() {
-            return Err(AuthMutationError::BadRequest("username is empty".to_owned()));
+            return Err(AuthMutationError::BadRequest(
+                "username is empty".to_owned(),
+            ));
         }
 
         let _guard = ACCS_WRITE_LOCK.lock();
         let mut next_accounts = store.read().accounts_snapshot();
         if !next_accounts.contains_key(user) {
-            return Err(AuthMutationError::NotFound(format!("user {user:?} not found")));
+            return Err(AuthMutationError::NotFound(format!(
+                "user {user:?} not found"
+            )));
         }
         if http_auth && next_accounts.len() <= 1 {
             return Err(AuthMutationError::BadRequest(
@@ -396,7 +392,11 @@ impl IpRule {
         {
             return match net_ip {
                 IpAddr::V4(b) if prefix <= 32 => {
-                    let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
                     Some(Self::CidrV4 {
                         net: u32::from(b) & mask,
                         mask,
@@ -424,8 +424,12 @@ impl IpRule {
     fn matches(&self, ip: IpAddr) -> bool {
         match self {
             Self::Exact(exact) => ip == *exact,
-            Self::CidrV4 { net, mask } => matches!(ip, IpAddr::V4(a) if (u32::from(a) & *mask) == *net),
-            Self::CidrV6 { net, mask } => matches!(ip, IpAddr::V6(a) if (u128::from(a) & *mask) == *net),
+            Self::CidrV4 { net, mask } => {
+                matches!(ip, IpAddr::V4(a) if (u32::from(a) & *mask) == *net)
+            }
+            Self::CidrV6 { net, mask } => {
+                matches!(ip, IpAddr::V6(a) if (u128::from(a) & *mask) == *net)
+            }
             Self::Prefix(prefix) => ip.to_string().starts_with(prefix),
         }
     }
@@ -496,7 +500,10 @@ fn normalize_allowed_referer_host(entry: &str) -> Option<String> {
     if trimmed.contains("://") {
         return url::Url::parse(trimmed)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim_start_matches('.').to_ascii_lowercase()))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches('.').to_ascii_lowercase())
+            })
             .filter(|h| !h.is_empty());
     }
     let without_path = trimmed.split('/').next().unwrap_or(trimmed);
@@ -709,7 +716,10 @@ mod tests {
             Some("10.0.0.5".parse().unwrap())
         ));
 
-        hdrs.insert(header::REFERER, HeaderValue::from_static("https://evil.test/page"));
+        hdrs.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://evil.test/page"),
+        );
         assert!(!waf_allows_request(
             &lists,
             "/stream",
@@ -743,7 +753,10 @@ mod tests {
             Some("10.0.0.5".parse().unwrap())
         ));
 
-        hdrs.insert(header::REFERER, HeaderValue::from_static("https://app.example.com/watch"));
+        hdrs.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://app.example.com/watch"),
+        );
         assert!(waf_allows_request(
             &lists,
             "/stream",
@@ -810,7 +823,11 @@ mod tests {
     #[test]
     fn auth_store_load_fails_closed_on_missing_invalid_and_empty_accs_db() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        assert!(!AuthStore::load(dir.path(), false).expect("disabled load").is_enabled());
+        assert!(
+            !AuthStore::load(dir.path(), false)
+                .expect("disabled load")
+                .is_enabled()
+        );
 
         // Missing accs.db when http_auth is true -> error
         assert!(AuthStore::load(dir.path(), true).is_err());

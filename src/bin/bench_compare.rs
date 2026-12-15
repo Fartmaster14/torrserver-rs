@@ -16,13 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    routing::get,
-};
+use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use bytes::Bytes;
 use clap::Parser;
 use reqwest::Client;
@@ -43,7 +37,10 @@ const SYNTH_READ_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const SEEK_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Parser)]
-#[command(name = "bench_compare", about = "Go TorrServer vs Rust torrserver-rs comparative benchmark")]
+#[command(
+    name = "bench_compare",
+    about = "Go TorrServer vs Rust torrserver-rs comparative benchmark"
+)]
 struct BenchArgs {
     /// Path to original Go TorrServer binary.
     #[arg(long, default_value = "dist/TorrServer-windows-amd64.exe")]
@@ -325,9 +322,8 @@ fn create_synthetic_torrent_bundle(
 
     let mut torrent = Vec::with_capacity(64 + announce_url.len() + info.len());
     torrent.push(b'd');
-    torrent.extend_from_slice(
-        format!("8:announce{}:{announce_url}", announce_url.len()).as_bytes(),
-    );
+    torrent
+        .extend_from_slice(format!("8:announce{}:{announce_url}", announce_url.len()).as_bytes());
     torrent.extend_from_slice(b"4:info");
     torrent.extend_from_slice(&info);
     torrent.push(b'e');
@@ -466,7 +462,9 @@ async fn serve_bep3_connection(
         }
 
         if let Some((piece_idx, begin, req_len)) = pending.pop_front() {
-            let abs_off = piece_idx.saturating_mul(SYNTH_PIECE_LEN).saturating_add(begin);
+            let abs_off = piece_idx
+                .saturating_mul(SYNTH_PIECE_LEN)
+                .saturating_add(begin);
             if abs_off.saturating_add(req_len) > size_bytes || req_len > 256 * 1024 {
                 continue;
             }
@@ -649,10 +647,16 @@ async fn spawn_server(
     let version = loop {
         if Instant::now() > deadline {
             guard.shutdown_and_wait();
-            bail!("{} did not become ready on {echo_url} within 20s", bin_path.display());
+            bail!(
+                "{} did not become ready on {echo_url} within 20s",
+                bin_path.display()
+            );
         }
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_millis(45), probe_client.get(&echo_url).send()).await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_millis(45),
+            probe_client.get(&echo_url).send(),
+        )
+        .await
             && resp.status().is_success()
             && let Ok(text) = resp.text().await
         {
@@ -665,7 +669,11 @@ async fn spawn_server(
     Ok((guard, base_url, startup_ms, version))
 }
 
-async fn configure_server_settings(client: &Client, base_url: &str, disable_dht: bool) -> anyhow::Result<()> {
+async fn configure_server_settings(
+    client: &Client,
+    base_url: &str,
+    disable_dht: bool,
+) -> anyhow::Result<()> {
     let get_resp = client
         .post(format!("{base_url}/settings"))
         .json(&json!({ "action": "get" }))
@@ -887,7 +895,11 @@ async fn stream_range_and_measure(
         eprintln!("LEN MISMATCH at range {start}-{end}: got {total_read}, expected {expected_len}");
         verified = false;
     }
-    Ok((ttfb_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0), total_read, verified))
+    Ok((
+        ttfb_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0),
+        total_read,
+        verified,
+    ))
 }
 
 async fn bench_synthetic_streaming(
@@ -987,7 +999,10 @@ async fn query_swarm_peers(client: &Client, base_url: &str, hash: &str) -> Optio
     }
     let v: Value = resp.json().await.ok()?;
     let active = v.get("active_peers").and_then(|x| x.as_i64()).unwrap_or(0);
-    let seeders = v.get("connected_seeders").and_then(|x| x.as_i64()).unwrap_or(0);
+    let seeders = v
+        .get("connected_seeders")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
     let total = v.get("total_peers").and_then(|x| x.as_i64()).unwrap_or(0);
     Some((active, seeders, total))
 }
@@ -1103,9 +1118,9 @@ async fn bench_real_magnet(
             && let Some(files) = v.get("file_stats").and_then(|f| f.as_array())
             && !files.is_empty()
         {
-            let best = files.iter().max_by_key(|f| {
-                f.get("length").and_then(|l| l.as_i64()).unwrap_or(0)
-            });
+            let best = files
+                .iter()
+                .max_by_key(|f| f.get("length").and_then(|l| l.as_i64()).unwrap_or(0));
             if let Some(f) = best {
                 let id = f.get("id").and_then(|x| x.as_i64()).unwrap_or(1) as i32;
                 let len = f.get("length").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -1297,7 +1312,9 @@ async fn run_suite_for_binary(
                         .rev()
                         .collect::<Vec<_>>()
                         .join("\n");
-                    eprintln!("=== {label} server.log tail ===\n{tail}\n===============================");
+                    eprintln!(
+                        "=== {label} server.log tail ===\n{tail}\n==============================="
+                    );
                 }
                 if let Ok(st) = client.get(format!("{base_url}/stat")).send().await
                     && let Ok(txt) = st.text().await
@@ -1390,10 +1407,7 @@ async fn run_suite_for_binary(
     })
 }
 
-fn fmt_swarm_peers(
-    play: Option<(i64, i64, i64)>,
-    end: Option<(i64, i64, i64)>,
-) -> String {
+fn fmt_swarm_peers(play: Option<(i64, i64, i64)>, end: Option<(i64, i64, i64)>) -> String {
     match (play, end) {
         (Some((a1, s1, t1)), Some((a2, s2, t2))) => format!("{a1}/{s1}/{t1} -> {a2}/{s2}/{t2}"),
         (Some((a, s, t)), None) | (None, Some((a, s, t))) => format!("{a}/{s}/{t}"),
@@ -1410,7 +1424,10 @@ fn fmt_opt(val: Option<f64>, decimals: usize, suffix: &str) -> String {
 
 fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> String {
     let mut md = String::new();
-    let _ = writeln!(md, "# Comparative Benchmark: Go TorrServer vs. Rust `torrserver-rs`\n");
+    let _ = writeln!(
+        md,
+        "# Comparative Benchmark: Go TorrServer vs. Rust `torrserver-rs`\n"
+    );
     let _ = writeln!(
         md,
         "- **Go ({}):** `{}` (`{}`)",
@@ -1437,8 +1454,7 @@ fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> St
     let _ = writeln!(
         md,
         "- **Stream + Seek Workload:** `{} MiB` sequential stream + `20` rapid `256 KiB` `Range` seeks (`N = {}` iterations; median with `min..max`)\n",
-        rs.synth.streamed_mb,
-        rs.synth.iterations
+        rs.synth.streamed_mb, rs.synth.iterations
     );
 
     let _ = writeln!(md, "## 1. Core & Synthetic Loopback Comparison\n");
@@ -1547,8 +1563,15 @@ fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> St
     );
 
     if rs.synth.iterations > 1 || go.synth.iterations > 1 {
-        let _ = writeln!(md, "### Per-Iteration Synthetic Runs (`N = {}`)\n", rs.synth.iterations);
-        let _ = writeln!(md, "| Engine | Iter | Play TTFB | Throughput | Seek Avg | Seek p95 | Peak RSS | Verified |");
+        let _ = writeln!(
+            md,
+            "### Per-Iteration Synthetic Runs (`N = {}`)\n",
+            rs.synth.iterations
+        );
+        let _ = writeln!(
+            md,
+            "| Engine | Iter | Play TTFB | Throughput | Seek Avg | Seek p95 | Peak RSS | Verified |"
+        );
         let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---|");
         for (name, runs) in [("Go", &go.synth.runs), ("Rust", &rs.synth.runs)] {
             for (idx, r) in runs.iter().enumerate() {
@@ -1572,7 +1595,11 @@ fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> St
     if go.real.attempted || rs.real.attempted {
         let _ = writeln!(md, "## 2. Real-World Magnet Comparison\n");
         let _ = writeln!(md, "- **Magnet:** `{}`\n", args.real_magnet);
-        let _ = writeln!(md, "| Metric | Go (`{}`) | Rust (`{}`) |", go.version, rs.version);
+        let _ = writeln!(
+            md,
+            "| Metric | Go (`{}`) | Rust (`{}`) |",
+            go.version, rs.version
+        );
         let _ = writeln!(md, "|---|---:|---:|");
         let _ = writeln!(
             md,
@@ -1652,7 +1679,10 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let synth_bytes = args.synth_mb * 1024 * 1024;
-    println!("Generating & seeding {} MiB deterministic payload on 127.0.0.1...", args.synth_mb);
+    println!(
+        "Generating & seeding {} MiB deterministic payload on 127.0.0.1...",
+        args.synth_mb
+    );
     let t_seed = Instant::now();
     let (seeder, torrent_bytes, info_hash, announce_url) =
         start_local_seeder("bench_synth.mkv", synth_bytes).await?;
@@ -1687,7 +1717,10 @@ async fn main() -> anyhow::Result<()> {
     let markdown = render_markdown(&go_report, &rs_report, &args);
     std::fs::write(&args.out_md, &markdown)
         .with_context(|| format!("failed to write {}", args.out_md.display()))?;
-    println!("\nBenchmark complete! Report written to {}", args.out_md.display());
+    println!(
+        "\nBenchmark complete! Report written to {}",
+        args.out_md.display()
+    );
     println!("\n{markdown}");
 
     Ok(())

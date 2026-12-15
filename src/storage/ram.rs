@@ -121,6 +121,7 @@ pub struct TorrRamCache {
     reserved_pieces: Mutex<HashMap<u32, Instant>>,
     has_reserved_pieces: AtomicBool,
     readers: RwLock<HashMap<usize, ReaderCursor>>,
+    last_active_file: RwLock<Option<usize>>,
     eviction_lock: Mutex<()>,
     pending_evictions: Mutex<VecDeque<ValidPieceIndex>>,
     has_pending_evictions: AtomicBool,
@@ -161,6 +162,7 @@ impl TorrRamCache {
             reserved_pieces: Mutex::new(HashMap::new()),
             has_reserved_pieces: AtomicBool::new(false),
             readers: RwLock::new(HashMap::new()),
+            last_active_file: RwLock::new(None),
             eviction_lock: Mutex::new(()),
             pending_evictions: Mutex::new(VecDeque::new()),
             has_pending_evictions: AtomicBool::new(false),
@@ -175,12 +177,18 @@ impl TorrRamCache {
     pub fn update_limits(&self, capacity_bytes: u64, readahead_pct: u8) {
         let piece_len = self.lengths.default_piece_length().max(1) as u64;
         let effective_cap = capacity_bytes.max(piece_len);
-        self.capacity_bytes
-            .store(effective_cap, Ordering::Release);
+        let old_cap = self.capacity_bytes.swap(effective_cap, Ordering::AcqRel);
         self.readahead_pct
             .store(readahead_pct.clamp(5, 100), Ordering::Release);
         let new_max = compute_max_pooled(effective_cap, self.pool.piece_len);
         self.pool.set_max_pooled(new_max);
+        if effective_cap < old_cap {
+            {
+                let _evict_guard = self.eviction_lock.lock();
+                self.evict_completed_pieces_down_to_locked(effective_cap, None);
+            }
+            self.flush_pending_evictions();
+        }
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -202,6 +210,7 @@ impl TorrRamCache {
             let mut readers = self.readers.write();
             match position {
                 Some((pos, lookahead_bytes)) => {
+                    *self.last_active_file.write() = Some(file_id);
                     readers.insert(
                         stream_id,
                         ReaderCursor {
@@ -230,7 +239,11 @@ impl TorrRamCache {
         };
         if let Some(windows) = prune_windows {
             let mut reserved = self.reserved_pieces.lock();
-            reserved.retain(|&rp, _| windows.iter().any(|&(_s, e, reader_p)| rp >= reader_p && rp < e));
+            reserved.retain(|&rp, _| {
+                windows
+                    .iter()
+                    .any(|&(_s, e, reader_p)| rp >= reader_p && rp < e)
+            });
             if reserved.is_empty() {
                 self.has_reserved_pieces.store(false, Ordering::Release);
             }
@@ -267,7 +280,7 @@ impl TorrRamCache {
         let &(file_off, file_len) = self.file_offsets.get(cursor.file_id)?;
         let abs_pos = file_off.saturating_add(cursor.position);
         let effective_ahead = if cursor.lookahead_bytes > 0 {
-            ahead.min(cursor.lookahead_bytes.max(dpl))
+            ahead.min(cursor.lookahead_bytes)
         } else {
             ahead
         };
@@ -379,6 +392,217 @@ impl TorrRamCache {
         Ok(())
     }
 
+    fn protected_files_snapshot(&self) -> Vec<usize> {
+        let mut files: Vec<usize> = {
+            let readers = self.readers.read();
+            let mut out = Vec::with_capacity(readers.len());
+            for cursor in readers.values() {
+                if !out.contains(&cursor.file_id) {
+                    out.push(cursor.file_id);
+                }
+            }
+            out
+        };
+        if files.is_empty()
+            && let Some(fid) = *self.last_active_file.read()
+        {
+            files.push(fid);
+        }
+        files
+    }
+
+    fn is_piece_head_or_tail_protected(
+        &self,
+        piece_idx: u32,
+        protected_files: &[usize],
+        protect_bytes: u64,
+    ) -> bool {
+        if protect_bytes == 0 || protected_files.is_empty() {
+            return false;
+        }
+        let dpl = self.lengths.default_piece_length().max(1) as u64;
+        let p_start = (piece_idx as u64).saturating_mul(dpl);
+        let p_end = p_start.saturating_add(dpl);
+        for &fid in protected_files {
+            let Some(&(file_off, file_len)) = self.file_offsets.get(fid) else {
+                continue;
+            };
+            if file_len == 0 {
+                continue;
+            }
+            let prot = protect_bytes.min(file_len);
+            let head_start = file_off;
+            let head_end = file_off.saturating_add(prot);
+            let tail_end = file_off.saturating_add(file_len);
+            let tail_start = tail_end.saturating_sub(prot);
+            if (p_start < head_end && p_end > head_start)
+                || (p_start < tail_end && p_end > tail_start)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn evict_completed_pieces_down_to_locked(
+        &self,
+        target_bytes: u64,
+        protect_piece: Option<usize>,
+    ) {
+        let piece_alloc = self.pool.piece_len as u64;
+        if self.allocated_bytes.load(Ordering::Acquire) <= target_bytes {
+            return;
+        }
+
+        let windows = self.active_reader_windows();
+        let effective_cap = self.capacity_bytes.load(Ordering::Acquire).max(piece_alloc);
+        let protect_bytes = (self.pool.piece_len as u64)
+            .max(8 * 1024 * 1024)
+            .min(effective_cap / 4);
+        let protected_files = self.protected_files_snapshot();
+
+        // Sort priority:
+        // tier 0: outside all active reader windows, unprotected (oldest-accessed first)
+        // tier 1: inside a reader window, behind the active reader cursor, unprotected (oldest first)
+        // tier 2: ahead of the active reader cursor, unprotected (evict furthest lookahead tail first)
+        // tier 3: head/tail protected pieces (evicted ONLY as a last resort)
+        let alloc_indices: Vec<usize> = self.allocated_slots.read().iter().copied().collect();
+        let mut candidates: Vec<(u8, u32, u64, usize)> = Vec::with_capacity(alloc_indices.len());
+
+        for idx in alloc_indices {
+            let slot = &self.slots[idx];
+            if protect_piece == Some(idx) || !slot.completed.load(Ordering::Acquire) {
+                continue;
+            }
+            let p = idx as u32;
+            // Never evict the exact piece an active reader is currently reading.
+            if windows.iter().any(|&(_, _, reader_p)| reader_p == p) {
+                continue;
+            }
+            let seq = slot.last_access.load(Ordering::Acquire);
+            let is_protected =
+                self.is_piece_head_or_tail_protected(p, &protected_files, protect_bytes);
+            let mut any_match = false;
+            let mut all_behind = true;
+            let mut min_dist = u32::MAX;
+            for &(s, e, rp) in &windows {
+                if p >= s && p < e {
+                    any_match = true;
+                    if p >= rp {
+                        all_behind = false;
+                        min_dist = min_dist.min(p - rp);
+                    }
+                }
+            }
+            let key = if is_protected {
+                (3, u32::from(any_match), seq, idx)
+            } else if !any_match {
+                (0, 0, seq, idx)
+            } else if all_behind {
+                (1, 0, seq, idx)
+            } else {
+                (2, u32::MAX - min_dist, seq, idx)
+            };
+            candidates.push(key);
+        }
+
+        candidates.sort_by_key(|&(tier, dist_rev, seq, _)| (tier, dist_rev, seq));
+
+        let mut evicted_slots = Vec::new();
+        let mut evicted_indices = Vec::new();
+        for (_, _, _, idx) in candidates {
+            if self.allocated_bytes.load(Ordering::Acquire) <= target_bytes {
+                break;
+            }
+            if let Some(buf) = self.slots[idx].data.write().take() {
+                self.slots[idx].allocated.store(false, Ordering::Release);
+                self.slots[idx].written_bytes.store(0, Ordering::Release);
+                self.slots[idx].completed.store(false, Ordering::Release);
+                self.allocated_bytes
+                    .fetch_sub(piece_alloc, Ordering::AcqRel);
+                self.pool.release(buf);
+                evicted_slots.push(idx);
+                if let Some(valid) = self.lengths.validate_piece_index(idx as u32) {
+                    evicted_indices.push(valid);
+                }
+            }
+        }
+
+        if !evicted_slots.is_empty() {
+            let mut allocated = self.allocated_slots.write();
+            for idx in evicted_slots {
+                allocated.remove(&idx);
+            }
+        }
+        if !evicted_indices.is_empty() {
+            self.pending_evictions.lock().extend(evicted_indices);
+            self.has_pending_evictions.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns total cached bytes within the given `[start, end)` byte ranges of `file_id`.
+    pub fn cached_bytes_in_file_ranges(&self, file_id: usize, ranges: &[(u64, u64)]) -> u64 {
+        let Some(&(file_off, file_len)) = self.file_offsets.get(file_id) else {
+            return 0;
+        };
+        if file_len == 0 || ranges.is_empty() {
+            return 0;
+        }
+        let dpl = self.lengths.default_piece_length().max(1) as u64;
+        let total_pieces = self.lengths.total_pieces() as u64;
+        if total_pieces == 0 {
+            return 0;
+        }
+        let mut counted_pieces: HashSet<u32> = HashSet::new();
+        let mut sum = 0u64;
+        for &(rel_start, rel_end) in ranges {
+            let s = rel_start.min(file_len);
+            let e = rel_end.min(file_len);
+            if e <= s {
+                continue;
+            }
+            let abs_s = file_off.saturating_add(s);
+            let abs_e = file_off.saturating_add(e);
+            let first_p = (abs_s / dpl).min(total_pieces - 1) as u32;
+            let last_p = (abs_e.saturating_sub(1) / dpl).min(total_pieces - 1) as u32;
+            for p in first_p..=last_p {
+                if !counted_pieces.insert(p) {
+                    continue;
+                }
+                let Some(slot) = self.slots.get(p as usize) else {
+                    continue;
+                };
+                let p_abs_start = (p as u64).saturating_mul(dpl);
+                let p_len = self
+                    .lengths
+                    .validate_piece_index(p)
+                    .map(|v| self.lengths.piece_length(v) as u64)
+                    .unwrap_or(dpl);
+                let p_abs_end = p_abs_start.saturating_add(p_len);
+                let cached_in_piece = if slot.completed.load(Ordering::Acquire) {
+                    p_len
+                } else {
+                    slot.written_bytes.load(Ordering::Acquire).min(p_len)
+                };
+                if cached_in_piece == 0 {
+                    continue;
+                }
+                // Count intersection of [p_abs_start, p_abs_start + cached_in_piece) with target ranges.
+                let cached_end = p_abs_start.saturating_add(cached_in_piece).min(p_abs_end);
+                for &(r_s, r_e) in ranges {
+                    let rs = file_off.saturating_add(r_s.min(file_len));
+                    let re = file_off.saturating_add(r_e.min(file_len));
+                    let overlap_s = cached_end.min(rs.max(p_abs_start));
+                    let overlap_e = cached_end.min(re);
+                    if overlap_e > overlap_s {
+                        sum = sum.saturating_add(overlap_e - overlap_s);
+                    }
+                }
+            }
+        }
+        sum
+    }
+
     fn allocate_piece_under_ceiling(
         &self,
         cap: u64,
@@ -391,87 +615,20 @@ impl TorrRamCache {
         }
 
         if self.allocated_bytes.load(Ordering::Acquire) + piece_alloc > cap {
-            let windows = self.active_reader_windows();
-            // Sort priority:
-            // tier 0: outside all active reader windows (oldest-accessed first)
-            // tier 1: inside a reader window, already behind the active reader cursor (oldest first)
-            // tier 2: ahead of the active reader cursor (evict furthest lookahead tail first)
-            let alloc_indices: Vec<usize> = self.allocated_slots.read().iter().copied().collect();
-            let mut candidates: Vec<(u8, u32, u64, usize)> = Vec::with_capacity(alloc_indices.len());
-
-            for idx in alloc_indices {
-                let slot = &self.slots[idx];
-                if idx == piece_idx || !slot.completed.load(Ordering::Acquire) {
-                    continue;
-                }
-                let p = idx as u32;
-                // Never evict the exact piece an active reader is currently reading.
-                if windows.iter().any(|&(_, _, reader_p)| reader_p == p) {
-                    continue;
-                }
-                let seq = slot.last_access.load(Ordering::Acquire);
-                let mut any_match = false;
-                let mut all_behind = true;
-                let mut min_dist = u32::MAX;
-                for &(s, e, rp) in &windows {
-                    if p >= s && p < e {
-                        any_match = true;
-                        if p >= rp {
-                            all_behind = false;
-                            min_dist = min_dist.min(p - rp);
-                        }
-                    }
-                }
-                let key = if !any_match {
-                    (0, 0, seq, idx)
-                } else if all_behind {
-                    (1, 0, seq, idx)
-                } else {
-                    (2, u32::MAX - min_dist, seq, idx)
-                };
-                candidates.push(key);
-            }
-
-            candidates.sort_by_key(|&(tier, dist_rev, seq, _)| (tier, dist_rev, seq));
-
-            let mut evicted_slots = Vec::new();
-            let mut evicted_indices = Vec::new();
-            for (_, _, _, idx) in candidates {
-                if self.allocated_bytes.load(Ordering::Acquire) + piece_alloc <= cap {
-                    break;
-                }
-                if let Some(buf) = self.slots[idx].data.write().take() {
-                    self.slots[idx].allocated.store(false, Ordering::Release);
-                    self.slots[idx].written_bytes.store(0, Ordering::Release);
-                    self.slots[idx].completed.store(false, Ordering::Release);
-                    self.allocated_bytes.fetch_sub(piece_alloc, Ordering::AcqRel);
-                    self.pool.release(buf);
-                    evicted_slots.push(idx);
-                    if let Some(valid) = self.lengths.validate_piece_index(idx as u32) {
-                        evicted_indices.push(valid);
-                    }
-                }
-            }
-
-            if !evicted_slots.is_empty() {
-                let mut allocated = self.allocated_slots.write();
-                for idx in evicted_slots {
-                    allocated.remove(&idx);
-                }
-            }
-            if !evicted_indices.is_empty() {
-                self.pending_evictions.lock().extend(evicted_indices);
-                self.has_pending_evictions.store(true, Ordering::Release);
-            }
             // Note: never evict uncompleted/in-flight piece buffers, as ChunkTracker still counts
             // their partial chunks and evicting them would cause SHA-1 validation failures.
+            self.evict_completed_pieces_down_to_locked(
+                cap.saturating_sub(piece_alloc),
+                Some(piece_idx),
+            );
         }
 
         let newly_allocated = {
             let slot = &self.slots[piece_idx];
             let mut guard = slot.data.write();
             if guard.is_none() {
-                self.allocated_bytes.fetch_add(piece_alloc, Ordering::AcqRel);
+                self.allocated_bytes
+                    .fetch_add(piece_alloc, Ordering::AcqRel);
                 if !slot.completed.load(Ordering::Acquire) {
                     self.inflight_allocated_bytes
                         .fetch_add(piece_alloc, Ordering::AcqRel);
@@ -625,12 +782,14 @@ impl TorrRamCache {
         drop(guard);
         if let Some(buf) = evicted {
             let piece_alloc = self.pool.piece_len as u64;
-            self.allocated_slots.write().remove(&piece_index.get_usize());
-            let _ = self.allocated_bytes.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |v| Some(v.saturating_sub(piece_alloc)),
-            );
+            self.allocated_slots
+                .write()
+                .remove(&piece_index.get_usize());
+            let _ = self
+                .allocated_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(piece_alloc))
+                });
             let _ = self.inflight_allocated_bytes.try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -699,7 +858,9 @@ impl TorrRamCache {
             if let Some(windows) = active_windows.as_deref() {
                 reserved.retain(|&rp, ts| {
                     ts.elapsed() < Duration::from_secs(15)
-                        && windows.iter().any(|&(_s, e, reader_p)| rp >= reader_p && rp < e)
+                        && windows
+                            .iter()
+                            .any(|&(_s, e, reader_p)| rp >= reader_p && rp < e)
                         && self.slots.get(rp as usize).is_some_and(|s| {
                             !s.completed.load(Ordering::Acquire)
                                 && !s.allocated.load(Ordering::Acquire)
@@ -732,14 +893,21 @@ impl TorrRamCache {
         }
 
         // Prevent uncompleted in-flight + reserved pieces from over-committing past CacheSize.
-        let inflight_limit = cap.saturating_sub(piece_alloc).max(piece_alloc * 2).min(cap);
+        let inflight_limit = cap
+            .saturating_sub(piece_alloc)
+            .max(piece_alloc * 2)
+            .min(cap);
         if effective_inflight.saturating_add(piece_alloc) > inflight_limit {
             return false;
         }
 
         // Allow if within cache cap or at least one completed piece can be evicted.
         let alloc = self.allocated_bytes.load(Ordering::Acquire);
-        if alloc.saturating_add(reserved_unalloc).saturating_add(piece_alloc) <= cap {
+        if alloc
+            .saturating_add(reserved_unalloc)
+            .saturating_add(piece_alloc)
+            <= cap
+        {
             reserved.insert(p, now);
             self.has_reserved_pieces.store(true, Ordering::Release);
             return true;
@@ -1053,13 +1221,7 @@ mod tests {
         let total_len = 16 * 1024 * 1024u64; // 16 MiB (16 pieces)
         let cap = 4 * 1024 * 1024u64; // 4 MiB ceiling
         let lengths = Lengths::new(total_len, piece_len).expect("lengths");
-        let cache = TorrRamCache::new(
-            Id20::new([1u8; 20]),
-            lengths,
-            vec![(0, total_len)],
-            cap,
-            75,
-        );
+        let cache = TorrRamCache::new(Id20::new([1u8; 20]), lengths, vec![(0, total_len)], cap, 75);
 
         cache.update_reader(1, 0, Some((0, 0)));
 
@@ -1080,13 +1242,14 @@ mod tests {
             );
         }
 
-        // Latest piece must be readable; earliest piece should have been evicted.
+        // Piece 1 (unprotected middle piece) must be evicted while latest piece 9 and head piece 0 survive.
         let mut out = vec![0u8; piece_len as usize];
         cache
             .read_at(0, 9 * piece_len as u64, &mut out)
             .expect("read latest piece");
         assert_eq!(out[0], 0xAB);
-        assert!(cache.read_at(0, 0, &mut out).is_err());
+        assert!(cache.read_at(0, 0, &mut out).is_ok());
+        assert!(cache.read_at(0, piece_len as u64, &mut out).is_err());
     }
 
     #[test]
@@ -1131,7 +1294,9 @@ mod tests {
                             .expect("concurrent write");
                     }
 
-                    let valid = lengths.validate_piece_index(global_piece).expect("valid piece");
+                    let valid = lengths
+                        .validate_piece_index(global_piece)
+                        .expect("valid piece");
                     cache.mark_piece_completed(valid);
 
                     assert!(
@@ -1294,13 +1459,7 @@ mod tests {
         let total_len = 32 * piece_len as u64;
         let cap = 64 * 1024 * 1024u64; // 4 slots -> max 3 unallocated reservations
         let lengths = Lengths::new(total_len, piece_len).expect("lengths");
-        let cache = TorrRamCache::new(
-            Id20::new([5u8; 20]),
-            lengths,
-            vec![(0, total_len)],
-            cap,
-            95,
-        );
+        let cache = TorrRamCache::new(Id20::new([5u8; 20]), lengths, vec![(0, total_len)], cap, 95);
 
         cache.update_reader(1, 0, Some((0, 0)));
         for i in 0..3u32 {
@@ -1422,7 +1581,10 @@ mod tests {
             position: 0,
             lookahead_bytes: 0,
         };
-        assert_eq!(cache.cursor_window(&cursor, 64 * 1024, 0, 0, 64 * 1024), None);
+        assert_eq!(
+            cache.cursor_window(&cursor, 64 * 1024, 0, 0, 64 * 1024),
+            None
+        );
     }
 
     #[test]
@@ -1480,5 +1642,96 @@ mod tests {
 
         cache.clear();
         assert!(cache.pool.free.lock().is_empty());
+    }
+
+    #[test]
+    fn update_limits_shrinks_completed_buffers_immediately_protecting_head_and_incomplete() {
+        let piece_len = 64 * 1024u32;
+        let total_len = 12 * piece_len as u64;
+        let lengths = Lengths::new(total_len, piece_len).expect("lengths");
+        let cache = TorrRamCache::new(
+            Id20::new([0x66; 20]),
+            lengths,
+            vec![(0, total_len)],
+            10 * piece_len as u64,
+            95,
+        );
+
+        let payload = vec![0x7Eu8; piece_len as usize];
+        // Write and complete pieces 0..6 (piece 0 = head, 1..5 = completed, 6 = incomplete).
+        for p in 0..6u64 {
+            cache
+                .write_at(0, p * piece_len as u64, &payload)
+                .expect("write completed piece");
+            cache.mark_piece_completed(lengths.validate_piece_index(p as u32).unwrap());
+        }
+        cache
+            .write_at(0, 6 * piece_len as u64, &payload[..4096])
+            .expect("write incomplete piece 6");
+        // Active reader at piece 5.
+        cache.update_reader(1, 0, Some((5 * piece_len as u64, 0)));
+
+        assert_eq!(cache.allocated_bytes(), 7 * piece_len as u64);
+
+        // Shrink capacity down to 4 pieces -> must evict completed unprotected pieces immediately
+        // while keeping active reader head (piece 5), head-protected piece 0, and incomplete piece 6.
+        cache.update_limits(4 * piece_len as u64, 95);
+        assert!(
+            cache.allocated_bytes() <= 4 * piece_len as u64,
+            "update_limits must shrink allocated_bytes immediately, got {}",
+            cache.allocated_bytes()
+        );
+        let mut out = vec![0u8; 4096];
+        assert!(
+            cache.read_at(0, 5 * piece_len as u64, &mut out).is_ok(),
+            "active head piece 5 must survive"
+        );
+        assert!(
+            cache.read_at(0, 6 * piece_len as u64, &mut out).is_ok(),
+            "incomplete piece 6 must survive"
+        );
+        assert!(
+            cache.read_at(0, 0, &mut out).is_ok(),
+            "head-protected piece 0 must survive"
+        );
+    }
+
+    #[test]
+    fn adaptive_head_and_tail_eviction_protection_preserves_file_ends() {
+        let piece_len = 64 * 1024u32;
+        let total_len = 16 * piece_len as u64;
+        let cap = 8 * piece_len as u64; // protect_bytes = max(64 KiB, 8 MiB).min(cap / 4) = 2 pieces
+        let lengths = Lengths::new(total_len, piece_len).expect("lengths");
+        let cache = TorrRamCache::new(
+            Id20::new([0x77; 20]),
+            lengths,
+            vec![(0, total_len)],
+            cap,
+            95,
+        );
+
+        let payload = vec![0x9Au8; piece_len as usize];
+        cache.update_reader(1, 0, Some((0, 0)));
+        // Write head (0, 1) and tail (14, 15).
+        for p in [0u64, 1, 14, 15] {
+            cache.write_at(0, p * piece_len as u64, &payload).unwrap();
+            cache.mark_piece_completed(lengths.validate_piece_index(p as u32).unwrap());
+        }
+        // Now stream middle pieces 4..10 forcing eviction pressure under 8-piece cap.
+        for p in 4..10u64 {
+            cache.update_reader(1, 0, Some((p * piece_len as u64, 0)));
+            cache.write_at(0, p * piece_len as u64, &payload).unwrap();
+            cache.mark_piece_completed(lengths.validate_piece_index(p as u32).unwrap());
+        }
+
+        let mut out = vec![0u8; 1024];
+        for protected_p in [0u64, 1, 14, 15] {
+            assert!(
+                cache
+                    .read_at(0, protected_p * piece_len as u64, &mut out)
+                    .is_ok(),
+                "protected head/tail piece {protected_p} should survive eviction before middle pieces"
+            );
+        }
     }
 }

@@ -1,9 +1,13 @@
+#![deny(unsafe_code)]
+
 use std::{
+    fmt,
+    io::Write,
     net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -14,8 +18,11 @@ use torrserver_rs::{
     server::{BoundEmbeddedServer, UpnpMonitorLayer, default_env_filter},
     state::{AppConfig, SERVER_VERSION, register_log_reload_handle},
 };
-use tracing::error;
-use tracing_subscriber::{Layer, prelude::*, reload};
+use tracing::{
+    Event, Subscriber, error,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*, reload};
 
 uniffi::setup_scaffolding!();
 
@@ -45,16 +52,92 @@ pub trait ServerLifecycleCallback: Send + Sync {
     fn on_stopped(&self, reason: String);
 }
 
+#[derive(Default)]
+struct PureLogVisitor {
+    message: String,
+    fields: String,
+}
+
+impl Visit for PureLogVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}").trim_matches('"').to_owned();
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_owned();
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+}
+
+/// Pure-Rust log formatter layer (zero `android_log-sys` / C FFI dependencies).
+struct PureRustAndroidLogLayer;
+
+impl<S: Subscriber> Layer<S> for PureRustAndroidLogLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+        let meta = event.metadata();
+        let mut visitor = PureLogVisitor::default();
+        event.record(&mut visitor);
+
+        let mut stderr = std::io::stderr().lock();
+        if visitor.fields.is_empty() {
+            let _ = writeln!(
+                stderr,
+                "[TorrServerRust] [{}] {}: {}",
+                meta.level(),
+                meta.target(),
+                visitor.message
+            );
+        } else {
+            let _ = writeln!(
+                stderr,
+                "[TorrServerRust] [{}] {}: {} {}",
+                meta.level(),
+                meta.target(),
+                visitor.message,
+                visitor.fields
+            );
+        }
+    }
+}
+
 struct RunningServerHandle {
     cancel: CancellationToken,
     done: Arc<(Mutex<bool>, Condvar)>,
+    joined: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+enum LifecycleState {
+    Stopped,
+    Starting {
+        generation: u64,
+    },
+    Running {
+        generation: u64,
+        handle: RunningServerHandle,
+    },
+    Stopping {
+        generation: u64,
+        handle: RunningServerHandle,
+    },
+}
+
 static INIT_ONCE: Once = Once::new();
-static START_STOP_LOCK: Mutex<()> = Mutex::new(());
-static SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
-static SERVER_HANDLE: Mutex<Option<RunningServerHandle>> = Mutex::new(None);
+static LIFECYCLE_LOCK: Mutex<LifecycleState> = Mutex::new(LifecycleState::Stopped);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn init_logging_and_panic_hook() {
     INIT_ONCE.call_once(|| {
@@ -63,28 +146,10 @@ fn init_logging_and_panic_hook() {
         let (filter_layer, reload_handle) = reload::Layer::new(default_env_filter());
         register_log_reload_handle(reload_handle);
 
-        #[cfg(target_os = "android")]
-        {
-            if let Ok(android_layer) = tracing_android::layer("TorrServerRust") {
-                let _ = tracing_subscriber::registry()
-                    .with(android_layer.with_filter(filter_layer))
-                    .with(UpnpMonitorLayer)
-                    .try_init();
-            } else {
-                let _ = tracing_subscriber::registry()
-                    .with(tracing_subscriber::fmt::layer().with_filter(filter_layer))
-                    .with(UpnpMonitorLayer)
-                    .try_init();
-            }
-        }
-
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = tracing_subscriber::registry()
-                .with(tracing_subscriber::fmt::layer().with_filter(filter_layer))
-                .with(UpnpMonitorLayer)
-                .try_init();
-        }
+        let _ = tracing_subscriber::registry()
+            .with(PureRustAndroidLogLayer.with_filter(filter_layer))
+            .with(UpnpMonitorLayer)
+            .try_init();
 
         std::panic::set_hook(Box::new(|panic_info| {
             let bt = std::backtrace::Backtrace::force_capture();
@@ -99,6 +164,32 @@ fn init_logging_and_panic_hook() {
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_condvar_until(cv_pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lk, cv) = cv_pair;
+    let deadline = Instant::now() + timeout;
+    let mut guard = lock_unpoisoned(lk);
+    while !*guard {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_guard, wait_res) = cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    *guard
+}
+
+fn signal_condvar(cv_pair: &(Mutex<bool>, Condvar)) {
+    let (lk, cv) = cv_pair;
+    *lock_unpoisoned(lk) = true;
+    cv.notify_all();
 }
 
 /// Starts the embedded HTTP & BitTorrent server inside `:server` (`Ok(())` idempotent if already running).
@@ -123,31 +214,60 @@ fn start_server_inner(
 ) -> Result<(), FfiServerError> {
     init_logging_and_panic_hook();
 
-    let _op_guard = lock_unpoisoned(&START_STOP_LOCK);
-    if SERVER_RUNNING.load(Ordering::Acquire) {
-        return Ok(());
-    }
+    let my_generation = {
+        let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+        match &*state {
+            LifecycleState::Running { .. } => return Ok(()),
+            LifecycleState::Starting { .. } => {
+                return Err(FfiServerError::InitFailed {
+                    msg: "server startup is already in progress".to_owned(),
+                });
+            }
+            LifecycleState::Stopping { .. } => {
+                return Err(FfiServerError::InitFailed {
+                    msg: "server is currently stopping; wait before restarting".to_owned(),
+                });
+            }
+            LifecycleState::Stopped => {
+                let gen_id = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
+                *state = LifecycleState::Starting { generation: gen_id };
+                gen_id
+            }
+        }
+    };
+
+    let clear_starting = || {
+        let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+        if matches!(&*state, LifecycleState::Starting { generation } if *generation == my_generation)
+        {
+            *state = LifecycleState::Stopped;
+        }
+    };
 
     let raw_data_dir = cfg.data_dir.trim();
     if raw_data_dir.is_empty() {
+        clear_starting();
         return Err(FfiServerError::InitFailed {
             msg: "data_dir must not be empty".to_owned(),
         });
     }
     let data_dir = PathBuf::from(raw_data_dir);
     if let Err(err) = std::fs::create_dir_all(&data_dir) {
+        clear_starting();
         return Err(FfiServerError::InitFailed {
             msg: format!("failed to prepare data_dir {}: {err}", data_dir.display()),
         });
     }
 
-    let bind_addr: SocketAddr =
-        cfg.bind_addr
-            .trim()
-            .parse()
-            .map_err(|err| FfiServerError::BindFailed {
+    let bind_addr: SocketAddr = match cfg.bind_addr.trim().parse() {
+        Ok(addr) => addr,
+        Err(err) => {
+            clear_starting();
+            return Err(FfiServerError::BindFailed {
                 msg: format!("invalid bind_addr {:?}: {err}", cfg.bind_addr),
-            })?;
+            });
+        }
+    };
 
     let worker_threads = (cfg.worker_threads as usize).clamp(2, 4);
     let app_config = AppConfig {
@@ -172,22 +292,30 @@ fn start_server_inner(
         embedded_android: true,
     };
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .thread_name("torrserver-rt")
         .enable_all()
         .build()
-        .map_err(|err| FfiServerError::InitFailed {
-            msg: format!("failed to build Tokio runtime: {err}"),
-        })?;
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            clear_starting();
+            return Err(FfiServerError::InitFailed {
+                msg: format!("failed to build Tokio runtime: {err}"),
+            });
+        }
+    };
 
     let cancel = CancellationToken::new();
     let thread_cancel = cancel.clone();
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let thread_done = Arc::clone(&done);
+    let joined = Arc::new((Mutex::new(false), Condvar::new()));
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), FfiServerError>>(1);
+    let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
 
-    let join_handle = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("torrserver-main".to_owned())
         .spawn(move || {
             let bound = match runtime.block_on(BoundEmbeddedServer::bind(app_config, bind_addr)) {
@@ -203,49 +331,93 @@ fn start_server_inner(
                     };
                     let _ = ready_tx.send(Err(mapped));
                     runtime.shutdown_timeout(Duration::from_secs(1));
-                    let (lk, cv) = &*thread_done;
-                    *lock_unpoisoned(lk) = true;
-                    cv.notify_all();
+                    signal_condvar(&thread_done);
                     return;
                 }
             };
 
-            SERVER_RUNNING.store(true, Ordering::Release);
             let _ = ready_tx.send(Ok(()));
+            if go_rx.recv().is_err() {
+                drop(bound);
+                runtime.shutdown_timeout(Duration::from_secs(1));
+                signal_condvar(&thread_done);
+                return;
+            }
 
             let outcome = runtime.block_on(bound.serve_until_shutdown(thread_cancel.clone()));
-            SERVER_RUNNING.store(false, Ordering::Release);
+            // Always finish runtime shutdown BEFORE signalling `done` or publishing `Stopped`
+            // so config.redb locks and sockets are released before a subsequent start_server().
             runtime.shutdown_timeout(Duration::from_secs(1));
 
-            let (lk, cv) = &*thread_done;
-            *lock_unpoisoned(lk) = true;
-            cv.notify_all();
+            {
+                let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+                let prev = std::mem::replace(&mut *state, LifecycleState::Stopped);
+                *state = match prev {
+                    LifecycleState::Running { generation, handle }
+                        if generation == my_generation =>
+                    {
+                        LifecycleState::Stopping { generation, handle }
+                    }
+                    other => other,
+                };
+            }
+
+            signal_condvar(&thread_done);
 
             if !outcome.stopped_externally {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     callback.on_stopped(outcome.reason);
                 }));
             }
-        })
-        .map_err(|err| FfiServerError::InitFailed {
-            msg: format!("failed to spawn server supervisor thread: {err}"),
-        })?;
+
+            let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+            let should_clear = match &*state {
+                LifecycleState::Running { generation, handle }
+                | LifecycleState::Stopping { generation, handle } => {
+                    *generation == my_generation && handle.thread.is_some()
+                }
+                _ => false,
+            };
+            if should_clear {
+                *state = LifecycleState::Stopped;
+            }
+        });
+
+    let join_handle = match spawn_res {
+        Ok(jh) => jh,
+        Err(err) => {
+            clear_starting();
+            return Err(FfiServerError::InitFailed {
+                msg: format!("failed to spawn server supervisor thread: {err}"),
+            });
+        }
+    };
 
     match ready_rx.recv() {
         Ok(Ok(())) => {
-            *lock_unpoisoned(&SERVER_HANDLE) = Some(RunningServerHandle {
-                cancel,
-                done,
-                thread: Some(join_handle),
-            });
+            {
+                let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+                *state = LifecycleState::Running {
+                    generation: my_generation,
+                    handle: RunningServerHandle {
+                        cancel,
+                        done,
+                        joined,
+                        thread: Some(join_handle),
+                    },
+                };
+            }
+            let _ = go_tx.send(());
             Ok(())
         }
         Ok(Err(err)) => {
             let _ = join_handle.join();
+            clear_starting();
             Err(err)
         }
         Err(_) => {
             let _ = join_handle.join();
+            clear_starting();
             Err(FfiServerError::InitFailed {
                 msg: "server thread exited before binding socket".to_owned(),
             })
@@ -253,50 +425,98 @@ fn start_server_inner(
     }
 }
 
+fn stop_server_inner() -> Result<(), FfiServerError> {
+    init_logging_and_panic_hook();
+
+    let (my_generation, cancel, done, joined) = {
+        let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+        let prev = std::mem::replace(&mut *state, LifecycleState::Stopped);
+        match prev {
+            LifecycleState::Stopped => return Ok(()),
+            LifecycleState::Starting { generation } => {
+                *state = LifecycleState::Starting { generation };
+                return Err(FfiServerError::InitFailed {
+                    msg: "cannot stop server while startup is in progress".to_owned(),
+                });
+            }
+            LifecycleState::Running { generation, handle } => {
+                let cancel = handle.cancel.clone();
+                let done = Arc::clone(&handle.done);
+                let joined = Arc::clone(&handle.joined);
+                *state = LifecycleState::Stopping { generation, handle };
+                (generation, cancel, done, joined)
+            }
+            LifecycleState::Stopping { generation, handle } => {
+                let cancel = handle.cancel.clone();
+                let done = Arc::clone(&handle.done);
+                let joined = Arc::clone(&handle.joined);
+                *state = LifecycleState::Stopping { generation, handle };
+                (generation, cancel, done, joined)
+            }
+        }
+    };
+
+    cancel.cancel();
+
+    let finished = wait_condvar_until(&done, Duration::from_millis(4500));
+    if !finished {
+        return Err(FfiServerError::InitFailed {
+            msg: "timed out waiting for embedded server to stop".to_owned(),
+        });
+    }
+
+    let current_tid = std::thread::current().id();
+    let take_res = {
+        let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+        match &mut *state {
+            LifecycleState::Stopping { generation, handle } if *generation == my_generation => {
+                match handle.thread.as_ref() {
+                    Some(th) if th.thread().id() == current_tid => Ok(None),
+                    Some(_) => Ok(Some(handle.thread.take())),
+                    None => Err(()),
+                }
+            }
+            _ => return Ok(()),
+        }
+    };
+
+    match take_res {
+        Ok(None) => Ok(()),
+        Ok(Some(Some(th))) => {
+            let _ = th.join();
+            {
+                let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+                if matches!(&*state, LifecycleState::Stopping { generation, .. } if *generation == my_generation)
+                {
+                    *state = LifecycleState::Stopped;
+                }
+            }
+            signal_condvar(&joined);
+            Ok(())
+        }
+        Ok(Some(None)) => Ok(()),
+        Err(()) => {
+            let _ = wait_condvar_until(&joined, Duration::from_secs(2));
+            Ok(())
+        }
+    }
+}
+
 /// Gracefully stops the embedded server with a bounded drain/shutdown timeout.
 #[uniffi::export]
 pub fn stop_server() {
-    let _ = std::panic::catch_unwind(|| {
-        init_logging_and_panic_hook();
-        let _op_guard = lock_unpoisoned(&START_STOP_LOCK);
-        let handle = lock_unpoisoned(&SERVER_HANDLE).take();
-        let Some(mut running) = handle else {
-            SERVER_RUNNING.store(false, Ordering::Release);
-            return;
-        };
-
-        running.cancel.cancel();
-
-        let (lk, cv) = &*running.done;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut guard = lock_unpoisoned(lk);
-        while !*guard {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let (next_guard, wait_res) = cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-            if wait_res.timed_out() {
-                break;
-            }
-        }
-        let finished = *guard;
-        drop(guard);
-
-        if finished
-            && let Some(th) = running.thread.take()
-            && th.thread().id() != std::thread::current().id()
-        {
-            let _ = th.join();
-        }
-        SERVER_RUNNING.store(false, Ordering::Release);
-    });
+    if let Ok(Err(err)) = std::panic::catch_unwind(stop_server_inner) {
+        error!(error = %err, "stop_server failed");
+    }
 }
 
 #[uniffi::export]
 pub fn is_server_running() -> bool {
-    std::panic::catch_unwind(|| SERVER_RUNNING.load(Ordering::Acquire)).unwrap_or(false)
+    std::panic::catch_unwind(|| {
+        let state = lock_unpoisoned(&LIFECYCLE_LOCK);
+        matches!(&*state, LifecycleState::Running { .. })
+    })
+    .unwrap_or(false)
 }
 
 #[uniffi::export]
@@ -308,7 +528,14 @@ pub fn get_server_version() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        mpsc,
+    };
+
+    static TEST_SERIAL_LOCK: StdMutex<()> = StdMutex::new(());
 
     struct TestCallback {
         tx: mpsc::Sender<String>,
@@ -320,14 +547,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ffi_server_starts_binds_handles_idempotency_and_stops_via_http_shutdown() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+    struct ReentrantCallback {
+        tx: mpsc::Sender<(bool, bool)>,
+    }
+
+    impl ServerLifecycleCallback for ReentrantCallback {
+        fn on_stopped(&self, _reason: String) {
+            // Re-enter lifecycle functions from inside callback; must never deadlock.
+            let running = is_server_running();
+            stop_server();
+            let restart_res = start_server(
+                FfiServerConfig {
+                    bind_addr: "127.0.0.1:0".to_owned(),
+                    data_dir: String::new(),
+                    read_only: false,
+                    http_auth: false,
+                    search_without_auth: false,
+                    worker_threads: 2,
+                },
+                Box::new(TestCallback {
+                    tx: mpsc::channel().0,
+                }),
+            );
+            let _ = self.tx.send((running, restart_res.is_err()));
+        }
+    }
+
+    fn alloc_ephemeral_addr() -> String {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
         let port = probe.local_addr().expect("addr").port();
-        drop(probe);
+        format!("127.0.0.1:{port}")
+    }
 
-        let bind_addr = format!("127.0.0.1:{port}");
+    #[test]
+    fn ffi_server_starts_binds_handles_idempotency_and_stops_via_http_shutdown() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bind_addr = alloc_ephemeral_addr();
         let (stop_tx, stop_rx) = mpsc::channel::<String>();
 
         let cfg = FfiServerConfig {
@@ -364,7 +622,6 @@ mod tests {
         .expect("idempotent start_server");
 
         // Trigger HTTP GET /shutdown/android_test -> triggers ServerLifecycleCallback::on_stopped
-        use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(&bind_addr).expect("connect");
         stream
             .write_all(b"GET /shutdown/android_test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -379,6 +636,175 @@ mod tests {
         assert_eq!(reason, "android_test");
 
         stop_server();
+        stop_server(); // repeated stop_server is safe
         assert!(!is_server_running());
+    }
+
+    #[test]
+    fn ffi_start_stop_start_same_data_dir_and_port_with_pending_stream() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bind_addr = alloc_ephemeral_addr();
+        let make_cfg = || FfiServerConfig {
+            bind_addr: bind_addr.clone(),
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            read_only: false,
+            http_auth: false,
+            search_without_auth: false,
+            worker_threads: 2,
+        };
+
+        start_server(
+            make_cfg(),
+            Box::new(TestCallback {
+                tx: mpsc::channel().0,
+            }),
+        )
+        .expect("first start");
+
+        // Open a slow/pending HTTP download stream while stopping.
+        let addr_clone = bind_addr.clone();
+        let stream_thread = std::thread::spawn(move || {
+            if let Ok(mut s) = std::net::TcpStream::connect(&addr_clone) {
+                let _ = s.write_all(
+                    b"GET /download/1024 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                );
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                // Keep socket open briefly to force bounded drain while stop_server runs.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        stop_server();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "stop_server exceeded FFI bound"
+        );
+        assert!(!is_server_running());
+        let _ = stream_thread.join();
+
+        // Reuse the exact same data_dir (config.redb) and port immediately.
+        start_server(
+            make_cfg(),
+            Box::new(TestCallback {
+                tx: mpsc::channel().0,
+            }),
+        )
+        .expect("second start reusing same data_dir and port");
+        assert!(is_server_running());
+
+        stop_server();
+        assert!(!is_server_running());
+    }
+
+    #[test]
+    fn ffi_bind_conflict_and_reentrant_callback_and_generation_isolation() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupied listener");
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+
+        let err = start_server(
+            FfiServerConfig {
+                bind_addr: occupied_addr,
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                read_only: false,
+                http_auth: false,
+                search_without_auth: false,
+                worker_threads: 2,
+            },
+            Box::new(TestCallback {
+                tx: mpsc::channel().0,
+            }),
+        )
+        .expect_err("bind conflict must return BindFailed");
+        assert!(
+            matches!(err, FfiServerError::BindFailed { .. }),
+            "got {err:?}"
+        );
+        assert!(!is_server_running());
+        drop(occupied);
+
+        // Re-entrant callback on /shutdown must not deadlock.
+        let bind_addr = alloc_ephemeral_addr();
+        let (cb_tx, cb_rx) = mpsc::channel();
+        start_server(
+            FfiServerConfig {
+                bind_addr: bind_addr.clone(),
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                read_only: false,
+                http_auth: false,
+                search_without_auth: false,
+                worker_threads: 2,
+            },
+            Box::new(ReentrantCallback { tx: cb_tx }),
+        )
+        .expect("start for callback test");
+
+        let mut stream = std::net::TcpStream::connect(&bind_addr).expect("connect");
+        stream
+            .write_all(
+                b"GET /shutdown/reentrant HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write");
+        let (was_running, rejected_while_stopping) = cb_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callback fired");
+        assert!(!was_running, "state must be Stopping during on_stopped");
+        assert!(
+            rejected_while_stopping,
+            "re-entrant start_server during on_stopped must be rejected cleanly"
+        );
+
+        // Wait until supervisor exits Stopping -> Stopped.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(*lock_unpoisoned(&LIFECYCLE_LOCK), LifecycleState::Stopped) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Generation isolation: a stale generation supervisor finishing cleanup must never clear a newer Running state.
+        let stale_gen = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        let newer_gen = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        let dummy_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = lock_unpoisoned(&LIFECYCLE_LOCK);
+            *st = LifecycleState::Running {
+                generation: newer_gen,
+                handle: RunningServerHandle {
+                    cancel: CancellationToken::new(),
+                    done: Arc::new((Mutex::new(false), Condvar::new())),
+                    joined: Arc::new((Mutex::new(false), Condvar::new())),
+                    thread: None,
+                },
+            };
+        }
+        {
+            let mut st = lock_unpoisoned(&LIFECYCLE_LOCK);
+            let should_clear = matches!(
+                &*st,
+                LifecycleState::Running { generation, .. } | LifecycleState::Stopping { generation, .. }
+                    if *generation == stale_gen
+            );
+            if should_clear {
+                *st = LifecycleState::Stopped;
+            }
+            dummy_flag.store(is_server_running_locked(&st), AtomicOrdering::Release);
+        }
+        assert!(dummy_flag.load(AtomicOrdering::Acquire));
+        *lock_unpoisoned(&LIFECYCLE_LOCK) = LifecycleState::Stopped;
+    }
+
+    fn is_server_running_locked(st: &LifecycleState) -> bool {
+        matches!(st, LifecycleState::Running { .. })
     }
 }

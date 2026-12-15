@@ -33,6 +33,7 @@ struct StreamState {
     file_abs_offset: u64,
     position: u64,
     lookahead_bytes: u64,
+    pub max_end: Option<u64>,
     waker: Option<Waker>,
 }
 
@@ -42,13 +43,19 @@ impl StreamState {
     }
 
     fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+        let eff_end = self.max_end.map_or(self.file_len, |m| m.min(self.file_len));
         let start = self.file_abs_offset.saturating_add(self.position);
-        let file_end = self.file_abs_offset.saturating_add(self.file_len);
-        let end = start.saturating_add(self.lookahead_bytes).min(file_end);
+        let abs_end = self.file_abs_offset.saturating_add(eff_end);
+        let end = start.saturating_add(self.lookahead_bytes).min(abs_end);
         let dpl = lengths.default_piece_length().max(1) as u64;
-        let start_id = u32::try_from(start / dpl).unwrap_or(u32::MAX);
-        let end_id = u32::try_from(end.div_ceil(dpl)).unwrap_or(u32::MAX);
-        (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
+        let range = if end <= start {
+            0..0
+        } else {
+            let start_id = u32::try_from(start / dpl).unwrap_or(u32::MAX);
+            let end_id = u32::try_from(end.div_ceil(dpl)).unwrap_or(u32::MAX);
+            start_id..end_id
+        };
+        range.filter_map(|i| lengths.validate_piece_index(i))
     }
 }
 
@@ -156,6 +163,7 @@ pub struct FileStream {
     file_id: usize,
     position: u64,
     lookahead_bytes: u64,
+    pub max_end: Option<u64>,
 
     // file params
     file_len: u64,
@@ -187,8 +195,9 @@ impl AsyncRead for FileStream {
         cx: &mut std::task::Context<'_>,
         tbuf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        // if the file is over, return 0
-        if self.position == self.file_len {
+        // if the file (or bounded window) is over, return 0
+        let eff_len = self.max_end.map_or(self.file_len, |m| m.min(self.file_len));
+        if self.position >= eff_len {
             debug!(
                 stream_id = self.stream_id,
                 file_id = self.file_id,
@@ -204,7 +213,7 @@ impl AsyncRead for FileStream {
                 .context("invalid position")
         );
 
-        let file_remaining = self.file_len - self.position;
+        let file_remaining = eff_len - self.position;
         let bytes_to_read: usize = poll_try_io!(
             (tbuf.remaining() as u64)
                 .min(current.piece_remaining as u64)
@@ -452,6 +461,17 @@ impl ManagedTorrent {
         start_pos: u64,
         lookahead_bytes: u64,
     ) -> anyhow::Result<FileStream> {
+        self.stream_with_bounds_at(file_id, start_pos, lookahead_bytes, None)
+            .await
+    }
+
+    pub async fn stream_with_bounds_at(
+        self: Arc<Self>,
+        file_id: usize,
+        start_pos: u64,
+        lookahead_bytes: u64,
+        max_end: Option<u64>,
+    ) -> anyhow::Result<FileStream> {
         // Streams need live or paused state, so wait out the initial check
         // of existing data instead of failing while it runs.
         self.wait_until_initialized().await?;
@@ -463,13 +483,19 @@ impl ManagedTorrent {
             let streams = self.streams()?;
             streams.next_id()
         };
-        let eff_lookahead = lookahead_bytes.max(1024 * 1024);
+        let eff_lookahead = if max_end.is_some() {
+            lookahead_bytes.max(1)
+        } else {
+            lookahead_bytes.max(1024 * 1024)
+        };
         let (fd_len, fd_offset) = self.with_storage_and_file(
             file_id,
             |_files, fi| (fi.len, fi.offset_in_torrent),
             &metadata,
         )?;
-        let clamped_start = start_pos.min(fd_len);
+        let eff_end = max_end.map_or(fd_len, |m| m.min(fd_len));
+        let clamped_start = start_pos.min(eff_end);
+        let initial_window = eff_end.saturating_sub(clamped_start).min(eff_lookahead);
         let streams = self.streams()?;
         let s = FileStream {
             stream_id,
@@ -477,6 +503,7 @@ impl ManagedTorrent {
             file_id,
             position: clamped_start,
             lookahead_bytes: eff_lookahead,
+            max_end,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -489,20 +516,23 @@ impl ManagedTorrent {
                 file_id,
                 position: clamped_start,
                 lookahead_bytes: eff_lookahead,
+                max_end,
                 waker: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
             },
         );
-        s.torrent.notify_storage_stream_event(
-            s.stream_id,
-            file_id,
-            Some((clamped_start, eff_lookahead)),
-        );
+        let event_range = if max_end.is_some() && clamped_start >= eff_end {
+            None
+        } else {
+            Some((clamped_start, initial_window))
+        };
+        s.torrent
+            .notify_storage_stream_event(s.stream_id, file_id, event_range);
         s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         s.torrent.notify_stream_seek();
 
-        debug!(stream_id = s.stream_id, file_id, start = clamped_start, "started stream");
+        debug!(stream_id = s.stream_id, file_id, start = clamped_start, ?max_end, "started stream");
 
         Ok(s)
     }
@@ -513,20 +543,32 @@ impl FileStream {
         self.position
     }
 
+    fn effective_lookahead_at(&self, pos: u64) -> Option<(u64, u64)> {
+        let eff_end = self.max_end.map_or(self.file_len, |m| m.min(self.file_len));
+        if self.max_end.is_some() && pos >= eff_end {
+            return None;
+        }
+        let eff_lookahead = eff_end.saturating_sub(pos).min(self.lookahead_bytes);
+        Some((pos, eff_lookahead))
+    }
+
     fn advance(&mut self, diff: u64) {
         let prev_pos = self.position;
         let new_pos = prev_pos + diff;
         let dpl = self.metadata.lengths().default_piece_length().max(1) as u64;
         let crossed_piece = (prev_pos / dpl) != (new_pos / dpl);
+        let hit_bound = self
+            .max_end
+            .is_some_and(|m| new_pos >= m.min(self.file_len));
         self.position = new_pos;
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
             entry.value_mut().position = new_pos;
         }
-        if crossed_piece {
+        if crossed_piece || hit_bound {
             self.torrent.notify_storage_stream_event(
                 self.stream_id,
                 self.file_id,
-                Some((new_pos, self.lookahead_bytes)),
+                self.effective_lookahead_at(new_pos),
             );
             self.torrent.wake_downloaders();
         }
@@ -540,7 +582,7 @@ impl FileStream {
         self.torrent.notify_storage_stream_event(
             self.stream_id,
             self.file_id,
-            Some((new_pos, self.lookahead_bytes)),
+            self.effective_lookahead_at(new_pos),
         );
         self.torrent.notify_stream_seek();
     }
@@ -569,6 +611,7 @@ mod tests {
                     file_abs_offset: 0,
                     position: pos_mb * 1024 * 1024,
                     lookahead_bytes: 16 * 1024 * 1024,
+                    max_end: None,
                     waker: None,
                 },
             );

@@ -33,9 +33,7 @@ use tracing::warn;
 
 use crate::{
     db::TorrDb,
-    models::{
-        BTSets, CacheState, TorrentDBRecord, TorrentFileStat, TorrentStat, TorrentStatus,
-    },
+    models::{BTSets, CacheState, TorrentDBRecord, TorrentFileStat, TorrentStat, TorrentStatus},
     state::{AppConfig, NetworkStatus, upnp_telemetry},
     storage::{TorrRamCache, TorrRamStorageFactory},
 };
@@ -74,9 +72,13 @@ struct ManagedEntry {
     handle: Option<ManagedTorrentHandle>,
     file_map: Vec<MappedTorrentFile>,
     file_stats_cache: Arc<[TorrentFileStat]>,
-    preloaded_bytes: i64,
+    preloaded_bytes: Arc<AtomicI64>,
     preload_size: i64,
+    preload_generation: u64,
+    preload_file_id: Option<usize>,
+    preload_ranges: Vec<(u64, u64)>,
     preload_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    activate_cancel: Option<tokio_util::sync::CancellationToken>,
     last_active: Arc<AtomicI64>,
     poster_lookup_started: bool,
     waking: bool,
@@ -103,6 +105,48 @@ impl Drop for EntryCleanupGuard {
     }
 }
 
+/// Releases a `waking` claim on drop unless explicitly disarmed after handoff or completion.
+struct WakeClaimGuard {
+    entry: Arc<RwLock<ManagedEntry>>,
+    wake_gen: u64,
+    armed: bool,
+}
+
+impl WakeClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WakeClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let notify = {
+            let mut entry = self.entry.write();
+            if entry.removed {
+                entry.waking = false;
+                Some(Arc::clone(&entry.info_notify))
+            } else if entry.generation == self.wake_gen {
+                entry.waking = false;
+                if entry.handle.is_none() {
+                    entry.stat = if entry.saved_in_db {
+                        TorrentStat::TorrentInDB
+                    } else {
+                        TorrentStat::TorrentClosed
+                    };
+                }
+                Some(Arc::clone(&entry.info_notify))
+            } else {
+                None
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct TorrentMeta<'a> {
     title: &'a str,
@@ -132,7 +176,8 @@ impl ManagedEntry {
         let hash = rec.hash.to_ascii_lowercase();
         let id20 = parse_id20(&hash).ok();
         let poster_lookup_started = !rec.poster.is_empty();
-        let info_bytes = crate::db::bbolt::normalize_torrent_bytes(rec.info_bytes).unwrap_or_default();
+        let info_bytes =
+            crate::db::bbolt::normalize_torrent_bytes(rec.info_bytes).unwrap_or_default();
         let file_map = if info_bytes.is_empty() {
             Vec::new()
         } else {
@@ -161,9 +206,13 @@ impl ManagedEntry {
             handle: None,
             file_map,
             file_stats_cache,
-            preloaded_bytes: 0,
+            preloaded_bytes: Arc::new(AtomicI64::new(0)),
             preload_size: 0,
+            preload_generation: 0,
+            preload_file_id: None,
+            preload_ranges: Vec::new(),
             preload_cancel: None,
+            activate_cancel: None,
             last_active: Arc::new(AtomicI64::new(rec.timestamp)),
             poster_lookup_started,
             waking: false,
@@ -179,8 +228,17 @@ impl ManagedEntry {
         if let Some(tx) = self.preload_cancel.take() {
             let _ = tx.send(true);
         }
-        self.preloaded_bytes = 0;
+        self.preload_generation = self.preload_generation.wrapping_add(1);
+        self.preload_file_id = None;
+        self.preload_ranges.clear();
+        self.preloaded_bytes.store(0, Ordering::Release);
         self.preload_size = 0;
+    }
+
+    fn cancel_activate(&mut self) {
+        if let Some(tok) = self.activate_cancel.take() {
+            tok.cancel();
+        }
     }
 
     fn sync_from_handle(&mut self, handle: &ManagedTorrentHandle) {
@@ -211,10 +269,7 @@ impl ManagedEntry {
                     .enumerate()
                     .filter(|(_, fi)| !fi.attrs.padding)
                     .map(|(rqbit_id, fi)| {
-                        let path = fi
-                            .relative_filename
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let path = fi.relative_filename.to_string_lossy().replace('\\', "/");
                         (rqbit_id, path, fi.len.min(i64::MAX as u64) as i64)
                     })
                     .collect();
@@ -252,21 +307,48 @@ impl ManagedEntry {
         }
     }
 
-    fn effective_stat(&self, handle_stats: Option<&TorrentStats>) -> TorrentStat {
+    fn compute_preloaded(&self, ram_cache: Option<&TorrRamCache>) -> i64 {
+        if self.preload_size <= 0 {
+            return 0;
+        }
+        if let Some(cache) = ram_cache
+            && let Some(fid) = self.preload_file_id
+            && !self.preload_ranges.is_empty()
+        {
+            let cached = cache
+                .cached_bytes_in_file_ranges(fid, &self.preload_ranges)
+                .min(self.preload_size as u64) as i64;
+            let prev = self.preloaded_bytes.load(Ordering::Acquire);
+            let best = prev.max(cached).min(self.preload_size);
+            if best > prev {
+                self.preloaded_bytes.store(best, Ordering::Release);
+            }
+            return best;
+        }
+        self.preloaded_bytes
+            .load(Ordering::Acquire)
+            .min(self.preload_size)
+    }
+
+    fn effective_stat(&self, handle_stats: Option<&TorrentStats>, preloaded: i64) -> TorrentStat {
         if let Some(stats) = handle_stats {
             match stats.state {
                 TorrentStatsState::Initializing { .. } => {
                     if self.file_map.is_empty() {
                         TorrentStat::TorrentGettingInfo
-                    } else if self.preload_size > 0 && self.preloaded_bytes < self.preload_size {
+                    } else if self.preload_cancel.is_some()
+                        && self.preload_size > 0
+                        && preloaded < self.preload_size
+                    {
                         TorrentStat::TorrentPreload
                     } else {
                         TorrentStat::TorrentWorking
                     }
                 }
                 TorrentStatsState::Live => {
-                    if self.preload_size > 0
-                        && self.preloaded_bytes < self.preload_size
+                    if self.preload_cancel.is_some()
+                        && self.preload_size > 0
+                        && preloaded < self.preload_size
                         && !stats.finished
                     {
                         TorrentStat::TorrentPreload
@@ -289,7 +371,8 @@ impl ManagedEntry {
 
     fn to_status(&self, ram_cache: Option<&TorrRamCache>) -> TorrentStatus {
         let stats_opt = self.handle.as_ref().map(|h| h.stats());
-        let stat = self.effective_stat(stats_opt.as_ref());
+        let preloaded = self.compute_preloaded(ram_cache);
+        let stat = self.effective_stat(stats_opt.as_ref(), preloaded);
 
         let file_stats = Arc::clone(&self.file_stats_cache);
 
@@ -350,30 +433,11 @@ impl ManagedEntry {
             } else {
                 let uploaded = st.uploaded_bytes.min(i64::MAX as u64) as i64;
                 (
-                    loaded,
-                    total,
-                    0.0,
-                    0.0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    uploaded,
-                    uploaded,
-                    0,
-                    0,
-                    0,
+                    loaded, total, 0.0, 0.0, 0, 0, 0, 0, 0, uploaded, uploaded, 0, 0, 0,
                 )
             }
         } else {
             (0, self.size, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-        };
-
-        let preloaded = if self.preloaded_bytes > 0 {
-            self.preloaded_bytes
-        } else {
-            loaded_size.min(self.preload_size)
         };
 
         TorrentStatus {
@@ -551,9 +615,12 @@ struct TorrEngineInner {
     ram_factory: TorrRamStorageFactory,
     isolated_test_mode: bool,
     session_init_lock: AsyncMutex<()>,
+    db_mutation_lock: parking_lot::Mutex<()>,
     session: RwLock<Option<Arc<Session>>>,
     applied_session_fp: RwLock<Option<SessionNetworkFingerprint>>,
     fetched_trackers_cache: RwLock<Option<(String, Vec<String>)>>,
+    startup_error: RwLock<Option<String>>,
+    reaper_started: AtomicBool,
     session_generation: AtomicU64,
     stopped: AtomicBool,
     torrents: DashMap<String, Arc<RwLock<ManagedEntry>>>,
@@ -594,7 +661,10 @@ impl TorrEngine {
         let torrents = DashMap::new();
         for rec in db.list_torrents().unwrap_or_default() {
             let key = rec.hash.to_ascii_lowercase();
-            torrents.insert(key, Arc::new(RwLock::new(ManagedEntry::from_db_record(rec))));
+            torrents.insert(
+                key,
+                Arc::new(RwLock::new(ManagedEntry::from_db_record(rec))),
+            );
         }
 
         Ok(Self {
@@ -605,9 +675,12 @@ impl TorrEngine {
                 ram_factory,
                 isolated_test_mode,
                 session_init_lock: AsyncMutex::new(()),
+                db_mutation_lock: parking_lot::Mutex::new(()),
                 session: RwLock::new(None),
                 applied_session_fp: RwLock::new(None),
                 fetched_trackers_cache: RwLock::new(None),
+                startup_error: RwLock::new(None),
+                reaper_started: AtomicBool::new(false),
                 session_generation: AtomicU64::new(0),
                 stopped: AtomicBool::new(false),
                 torrents,
@@ -617,16 +690,19 @@ impl TorrEngine {
         })
     }
 
-    /// Starts the underlying `librqbit::Session` if not already running and monitors idle torrents.
-    pub async fn start(&self) -> anyhow::Result<()> {
-        self.inner.stopped.store(false, Ordering::Release);
-        let sets = self.inner.settings.read().clone();
-        self.refresh_trackers_list_if_needed(&sets).await;
-        let _ = self.ensure_session().await?;
-        if let Some(dir) = self.inner.config.torrents_dir.clone()
-            && dir.exists()
+    /// Returns the most recent session startup error recorded during `start()` or `ensure_session()`.
+    pub fn last_startup_error(&self) -> Option<String> {
+        self.inner.startup_error.read().clone()
+    }
+
+    fn ensure_reaper_started(&self) {
+        if self
+            .inner
+            .reaper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            self.load_torrents_from_dir(&dir).await;
+            return;
         }
         let engine = self.clone();
         tokio::spawn(async move {
@@ -634,6 +710,7 @@ impl TorrEngine {
             loop {
                 interval.tick().await;
                 if engine.inner.stopped.load(Ordering::Acquire) {
+                    engine.inner.reaper_started.store(false, Ordering::Release);
                     break;
                 }
                 let timeout_secs = engine
@@ -695,12 +772,33 @@ impl TorrEngine {
                 }
             }
         });
+    }
+
+    /// Starts the underlying `librqbit::Session` if not already running and monitors idle torrents.
+    pub async fn start(&self) -> anyhow::Result<()> {
+        self.inner.stopped.store(false, Ordering::Release);
+        let sets = self.inner.settings.read().clone();
+        let bg_engine = self.clone();
+        tokio::spawn(async move {
+            bg_engine.refresh_trackers_list_if_needed(&sets).await;
+        });
+        if let Err(err) = self.ensure_session().await {
+            *self.inner.startup_error.write() = Some(format!("{err:#}"));
+            return Err(err);
+        }
+        if let Some(dir) = self.inner.config.torrents_dir.clone()
+            && dir.exists()
+        {
+            self.load_torrents_from_dir(&dir).await;
+        }
+        self.ensure_reaper_started();
         Ok(())
     }
 
     /// Gracefully stops the BitTorrent session and releases all buffered RAM pieces.
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::Release);
+        let _init_guard = self.inner.session_init_lock.lock().await;
         self.inner.session_generation.fetch_add(1, Ordering::AcqRel);
         let session = self.inner.session.write().take();
         *self.inner.applied_session_fp.write() = None;
@@ -712,6 +810,7 @@ impl TorrEngine {
             entry.generation = entry.generation.wrapping_add(1);
             entry.handle = None;
             entry.waking = false;
+            entry.cancel_activate();
             entry.cancel_preload();
             entry.stat = if entry.saved_in_db {
                 TorrentStat::TorrentInDB
@@ -733,7 +832,8 @@ impl TorrEngine {
         if let Some(sess) = self.inner.session.read().as_ref().cloned() {
             sess.ratelimits
                 .set_download_bps(positive_kib_to_bps(sets.download_rate_limit));
-            sess.ratelimits.set_upload_bps(positive_kib_to_bps(sets.upload_rate_limit));
+            sess.ratelimits
+                .set_upload_bps(positive_kib_to_bps(sets.upload_rate_limit));
             sess.ratelimits.set_disable_upload(sets.disable_upload);
         }
     }
@@ -752,7 +852,7 @@ impl TorrEngine {
             .unwrap_or_default();
 
         if sets.use_disk {
-            validate_torrents_save_path(sets).await?;
+            validate_torrents_save_path(&self.inner.config, sets).await?;
         }
 
         if changed_fields
@@ -786,7 +886,7 @@ impl TorrEngine {
         sets: &BTSets,
         rebind_retries: usize,
     ) -> anyhow::Result<Arc<Session>> {
-        let output_dir = resolve_default_output_dir(sets, &self.inner.config.data_dir);
+        let output_dir = resolve_default_output_dir(&self.inner.config, sets);
         tokio::fs::create_dir_all(&output_dir)
             .await
             .with_context(|| format!("create engine output dir {}", output_dir.display()))?;
@@ -877,42 +977,73 @@ impl TorrEngine {
     }
 
     async fn hot_restart_session(&self) -> anyhow::Result<()> {
-        let _guard = self.inner.session_init_lock.lock().await;
-        if self.inner.session.read().is_none() {
-            *self.inner.applied_session_fp.write() = None;
-            return Ok(());
-        }
-
-        let latest_sets = self.inner.settings.read().clone();
-        let new_fp =
-            SessionNetworkFingerprint::from_config_and_sets(&self.inner.config, &latest_sets);
-        let changed_fields = {
-            let applied = self.inner.applied_session_fp.read();
-            let Some(old) = applied.as_ref() else {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _guard = engine.inner.session_init_lock.lock().await;
+            if engine.inner.stopped.load(Ordering::Acquire) {
+                bail!("torrent engine is stopped");
+            }
+            if engine.inner.session.read().is_none() {
+                *engine.inner.applied_session_fp.write() = None;
                 return Ok(());
-            };
-            old.diff_fields(&new_fp)
-        };
-        if changed_fields.is_empty() {
-            return Ok(());
-        }
+            }
 
-        self.restart_session_locked(&latest_sets, new_fp, changed_fields)
-            .await
+            let latest_sets = engine.inner.settings.read().clone();
+            let new_fp =
+                SessionNetworkFingerprint::from_config_and_sets(&engine.inner.config, &latest_sets);
+            let changed_fields = {
+                let applied = engine.inner.applied_session_fp.read();
+                let Some(old) = applied.as_ref() else {
+                    return Ok(());
+                };
+                old.diff_fields(&new_fp)
+            };
+            if changed_fields.is_empty() {
+                return Ok(());
+            }
+
+            engine
+                .restart_session_locked(&latest_sets, new_fp, changed_fields)
+                .await
+        })
+        .await
+        .context("hot restart task panicked")?
     }
 
     /// Unconditionally hot-restarts the internal `librqbit` session without restarting the process.
     pub async fn force_hot_restart(&self) -> anyhow::Result<()> {
-        let _guard = self.inner.session_init_lock.lock().await;
-        if self.inner.session.read().is_none() {
-            *self.inner.applied_session_fp.write() = None;
-            return Ok(());
-        }
-        let latest_sets = self.inner.settings.read().clone();
-        let new_fp =
-            SessionNetworkFingerprint::from_config_and_sets(&self.inner.config, &latest_sets);
-        self.restart_session_locked(&latest_sets, new_fp, vec!["manual_restart"])
-            .await
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _guard = engine.inner.session_init_lock.lock().await;
+            if engine.inner.stopped.load(Ordering::Acquire) {
+                bail!("torrent engine is stopped");
+            }
+            let latest_sets = engine.inner.settings.read().clone();
+            let new_fp =
+                SessionNetworkFingerprint::from_config_and_sets(&engine.inner.config, &latest_sets);
+            if engine.inner.session.read().is_none() {
+                if latest_sets.use_disk {
+                    validate_torrents_save_path(&engine.inner.config, &latest_sets).await?;
+                }
+                let sess = match engine.create_session_with_options(&latest_sets, 5).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        *engine.inner.startup_error.write() = Some(format!("{err:#}"));
+                        return Err(err);
+                    }
+                };
+                *engine.inner.session.write() = Some(Arc::clone(&sess));
+                *engine.inner.applied_session_fp.write() = Some(new_fp);
+                *engine.inner.startup_error.write() = None;
+                engine.ensure_reaper_started();
+                return Ok(());
+            }
+            engine
+                .restart_session_locked(&latest_sets, new_fp, vec!["manual_restart"])
+                .await
+        })
+        .await
+        .context("force hot restart task panicked")?
     }
 
     async fn restart_session_locked(
@@ -922,8 +1053,13 @@ impl TorrEngine {
         changed_fields: Vec<&'static str>,
     ) -> anyhow::Result<()> {
         if latest_sets.use_disk {
-            validate_torrents_save_path(latest_sets).await?;
+            validate_torrents_save_path(&self.inner.config, latest_sets).await?;
         }
+
+        // Unpublish the old session BEFORE bumping session_generation so concurrent wakes
+        // observe `None` and block on `session_init_lock` instead of reusing the dying session.
+        let old_session = self.inner.session.write().take();
+        *self.inner.applied_session_fp.write() = None;
 
         let new_gen = self
             .inner
@@ -931,13 +1067,13 @@ impl TorrEngine {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
 
-        // Detach live handles & cancel preloads while keeping catalog entries + redb intact.
+        // Detach live handles & cancel preloads/activations while keeping catalog entries + redb intact.
         for kv in self.inner.torrents.iter() {
             let mut entry = kv.value().write();
             entry.generation = entry.generation.wrapping_add(1);
             entry.handle = None;
             entry.waking = false;
-            entry.preloaded_bytes = 0;
+            entry.cancel_activate();
             entry.cancel_preload();
             entry.stat = if entry.saved_in_db {
                 TorrentStat::TorrentInDB
@@ -947,19 +1083,29 @@ impl TorrEngine {
             entry.info_notify.notify_waiters();
         }
 
-        let old_session = self.inner.session.write().take();
-        *self.inner.applied_session_fp.write() = None;
         if let Some(old_sess) = old_session {
             old_sess.stop().await;
             drop(old_sess);
         }
         self.inner.ram_factory.clear_all();
 
-        *crate::state::upnp_telemetry().write() = crate::state::UpnpRuntimeStatus::default();
+        crate::state::reset_upnp_telemetry();
 
-        let new_sess = self.create_session_with_options(latest_sets, 5).await?;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            bail!("torrent engine stopped during hot restart");
+        }
+
+        let new_sess = match self.create_session_with_options(latest_sets, 5).await {
+            Ok(s) => s,
+            Err(err) => {
+                *self.inner.startup_error.write() = Some(format!("{err:#}"));
+                return Err(err);
+            }
+        };
         *self.inner.session.write() = Some(Arc::clone(&new_sess));
         *self.inner.applied_session_fp.write() = Some(new_fp);
+        *self.inner.startup_error.write() = None;
+        self.ensure_reaper_started();
 
         tracing::info!(
             session_generation = new_gen,
@@ -985,9 +1131,17 @@ impl TorrEngine {
 
         let sets = self.inner.settings.read().clone();
         let fp = SessionNetworkFingerprint::from_config_and_sets(&self.inner.config, &sets);
-        let sess = self.create_session_with_options(&sets, 0).await?;
+        let sess = match self.create_session_with_options(&sets, 0).await {
+            Ok(s) => s,
+            Err(err) => {
+                *self.inner.startup_error.write() = Some(format!("{err:#}"));
+                return Err(err);
+            }
+        };
         *self.inner.session.write() = Some(Arc::clone(&sess));
         *self.inner.applied_session_fp.write() = Some(fp);
+        *self.inner.startup_error.write() = None;
+        self.ensure_reaper_started();
         Ok(sess)
     }
 
@@ -1100,16 +1254,12 @@ impl TorrEngine {
                     .is_some_and(|cur| Arc::ptr_eq(cur, &sess));
             if !session_still_current || attempt == 3 {
                 let hash_str = hex::encode(handle.info_hash().0);
-                self.cleanup_stale_orphan(
-                    &hash_str,
-                    &sess,
-                    session_still_current,
-                    handle,
-                    None,
-                )
-                .await;
+                self.cleanup_stale_orphan(&hash_str, &sess, session_still_current, handle, None)
+                    .await;
                 if attempt == 3 {
-                    bail!("concurrent drop or session restart interrupted torrent addition for {hash_str}");
+                    bail!(
+                        "concurrent drop or session restart interrupted torrent addition for {hash_str}"
+                    );
                 }
             }
         }
@@ -1138,7 +1288,11 @@ impl TorrEngine {
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 self.wait_for_entry_cleanup(&hash, remaining).await?;
-                let Some(entry_arc) = self.inner.torrents.get(&hash).map(|e| Arc::clone(e.value()))
+                let Some(entry_arc) = self
+                    .inner
+                    .torrents
+                    .get(&hash)
+                    .map(|e| Arc::clone(e.value()))
                 else {
                     break;
                 };
@@ -1163,25 +1317,79 @@ impl TorrEngine {
                             entry.data = data.to_owned();
                         }
                         entry.last_active.store(now, Ordering::Release);
-                        entry.saved_in_db |= save_to_db;
-                        if entry.handle.is_none() && !entry.waking {
+                        let wake_claim = if entry.handle.is_none() && !entry.waking {
                             entry.waking = true;
                             entry.stat = TorrentStat::TorrentGettingInfo;
-                            Ok(Some(entry.generation))
+                            let tok = tokio_util::sync::CancellationToken::new();
+                            entry.cancel_activate();
+                            entry.activate_cancel = Some(tok.clone());
+                            Some((entry.generation, tok))
                         } else {
-                            Ok(None)
-                        }
+                            None
+                        };
+                        Ok(wake_claim)
                     }
                 };
 
                 match existing_outcome {
-                    Ok(wake_gen_opt) => {
+                    Ok(wake_claim_opt) => {
                         if save_to_db && !self.inner.config.read_only {
-                            let rec = entry_arc.read().to_db_record();
-                            let _ = self.inner.db.upsert_torrent(&rec);
+                            let db_res = {
+                                let _db_guard = self.inner.db_mutation_lock.lock();
+                                let still_valid = self
+                                    .inner
+                                    .torrents
+                                    .get(&hash)
+                                    .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc));
+                                if still_valid {
+                                    let rec_opt = {
+                                        let entry = entry_arc.read();
+                                        if entry.removed {
+                                            None
+                                        } else {
+                                            let mut rec = entry.to_db_record();
+                                            rec.hash = entry.hash.clone();
+                                            Some(rec)
+                                        }
+                                    };
+                                    match rec_opt {
+                                        Some(rec) => self.inner.db.upsert_torrent(&rec),
+                                        None => Ok(()),
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            if let Err(err) = db_res {
+                                if let Some((wake_gen, _)) = wake_claim_opt {
+                                    let notify = {
+                                        let mut entry = entry_arc.write();
+                                        if entry.generation == wake_gen && !entry.removed {
+                                            entry.waking = false;
+                                            entry.cancel_activate();
+                                            entry.stat = if entry.saved_in_db {
+                                                TorrentStat::TorrentInDB
+                                            } else {
+                                                TorrentStat::TorrentClosed
+                                            };
+                                            Some(Arc::clone(&entry.info_notify))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(n) = notify {
+                                        n.notify_waiters();
+                                    }
+                                }
+                                return Err(err);
+                            }
+                            let mut entry = entry_arc.write();
+                            if !entry.removed {
+                                entry.saved_in_db = true;
+                            }
                         }
 
-                        if let Some(wake_gen) = wake_gen_opt {
+                        if let Some((wake_gen, activate_cancel)) = wake_claim_opt {
                             let session_gen_before =
                                 self.inner.session_generation.load(Ordering::Acquire);
                             self.spawn_activate_entry(
@@ -1191,6 +1399,7 @@ impl TorrEngine {
                                 save_to_db,
                                 wake_gen,
                                 session_gen_before,
+                                activate_cancel,
                             );
                         }
 
@@ -1209,6 +1418,7 @@ impl TorrEngine {
             }
 
             let id20 = parse_id20(&hash).ok();
+            let activate_cancel = tokio_util::sync::CancellationToken::new();
             let entry = ManagedEntry {
                 hash: hash.clone(),
                 id20,
@@ -1230,9 +1440,13 @@ impl TorrEngine {
                 handle: None,
                 file_map: Vec::new(),
                 file_stats_cache: Arc::from([]),
-                preloaded_bytes: 0,
+                preloaded_bytes: Arc::new(AtomicI64::new(0)),
                 preload_size: 0,
+                preload_generation: 0,
+                preload_file_id: None,
+                preload_ranges: Vec::new(),
                 preload_cancel: None,
+                activate_cancel: Some(activate_cancel.clone()),
                 last_active: Arc::new(AtomicI64::new(now)),
                 poster_lookup_started: !poster.is_empty(),
                 waking: true,
@@ -1248,8 +1462,27 @@ impl TorrEngine {
                 .insert(hash.clone(), Arc::clone(&entry_arc));
 
             if save_to_db && !self.inner.config.read_only {
-                let rec = entry_arc.read().to_db_record();
-                self.inner.db.upsert_torrent(&rec)?;
+                let save_res = {
+                    let _db_guard = self.inner.db_mutation_lock.lock();
+                    let rec = entry_arc.read().to_db_record();
+                    self.inner.db.upsert_torrent(&rec)
+                };
+                if let Err(err) = save_res {
+                    let notify = {
+                        let mut entry = entry_arc.write();
+                        entry.removed = true;
+                        entry.waking = false;
+                        entry.cancel_activate();
+                        entry.generation = entry.generation.wrapping_add(1);
+                        Arc::clone(&entry.info_notify)
+                    };
+                    let _ = self
+                        .inner
+                        .torrents
+                        .remove_if(&hash, |_, v| Arc::ptr_eq(v, &entry_arc));
+                    notify.notify_waiters();
+                    return Err(err);
+                }
             }
 
             self.maybe_spawn_poster_enrichment(&entry_arc);
@@ -1261,6 +1494,7 @@ impl TorrEngine {
                 save_to_db,
                 0,
                 session_gen_before,
+                activate_cancel,
             );
             return Ok(entry_arc.read().to_status(None));
         }
@@ -1338,9 +1572,7 @@ impl TorrEngine {
                 .get(TorrentIdOrHash::Id(handle.id()))
                 .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
             {
-                let _ = sess
-                    .delete(TorrentIdOrHash::Id(handle.id()), false)
-                    .await;
+                let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
             }
             return;
         }
@@ -1350,16 +1582,15 @@ impl TorrEngine {
                 .get(TorrentIdOrHash::Id(handle.id()))
                 .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
             {
-                let _ = sess
-                    .delete(TorrentIdOrHash::Id(handle.id()), false)
-                    .await;
+                let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
             }
             self.inner.ram_factory.remove_cache(&handle.info_hash());
             return;
         }
 
         let (cache_by_bound_only, _guard) = {
-            if let Some(cur_entry_arc) = self.inner.torrents.get(hash).map(|e| Arc::clone(e.value()))
+            if let Some(cur_entry_arc) =
+                self.inner.torrents.get(hash).map(|e| Arc::clone(e.value()))
             {
                 let mut cur_entry = cur_entry_arc.write();
                 if cur_entry
@@ -1390,9 +1621,7 @@ impl TorrEngine {
             .get(TorrentIdOrHash::Id(handle.id()))
             .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
         {
-            let _ = sess
-                .delete(TorrentIdOrHash::Id(handle.id()), false)
-                .await;
+            let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
         }
         if cache_by_bound_only {
             self.inner
@@ -1403,6 +1632,7 @@ impl TorrEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_activate_entry(
         &self,
         sess: Arc<Session>,
@@ -1411,9 +1641,16 @@ impl TorrEngine {
         save_to_db: bool,
         wake_gen: u64,
         session_gen_before: u64,
+        cancel_token: tokio_util::sync::CancellationToken,
     ) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            let mut wake_guard = WakeClaimGuard {
+                entry: Arc::clone(&entry_arc),
+                wake_gen,
+                armed: true,
+            };
+
             let (hash, info_bytes, extra_trackers, aborted_early) = {
                 let e = entry_arc.read();
                 let still_current = !e.removed
@@ -1426,11 +1663,8 @@ impl TorrEngine {
                     !still_current,
                 )
             };
-            if aborted_early {
-                let mut entry = entry_arc.write();
-                if entry.generation == wake_gen {
-                    entry.waking = false;
-                }
+            if aborted_early || cancel_token.is_cancelled() {
+                drop(wake_guard);
                 return;
             }
 
@@ -1454,32 +1688,49 @@ impl TorrEngine {
                 );
                 (AddTorrent::TorrentFileBytes(b), t)
             } else {
-                let (m, t) =
-                    engine.prepare_magnet_for_mode(&parsed.normalized_url, Some(&hash), &raw_trackers);
+                let (m, t) = engine.prepare_magnet_for_mode(
+                    &parsed.normalized_url,
+                    Some(&hash),
+                    &raw_trackers,
+                );
                 (AddTorrent::Url(Cow::Owned(m)), t)
             };
             let opts = match engine.build_add_options(Some(&hash), opt_trackers) {
                 Ok(o) => o,
                 Err(err) => {
                     warn!(%hash, error = %err, "failed building add options");
-                    let mut entry = entry_arc.write();
-                    if !entry.removed && entry.generation == wake_gen {
-                        entry.waking = false;
-                    }
+                    drop(wake_guard);
                     return;
                 }
             };
 
-            match sess.add_torrent(add_src, Some(opts)).await {
+            let meta_timeout =
+                Duration::from_secs(inner.settings.read().torrent_disconnect_timeout.max(5) as u64);
+            let add_fut = sess.add_torrent(add_src, Some(opts));
+            let add_outcome = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    drop(wake_guard);
+                    return;
+                }
+                _ = tokio::time::sleep(meta_timeout) => {
+                    warn!(%hash, timeout_secs = meta_timeout.as_secs(), "background torrent activation timed out");
+                    drop(wake_guard);
+                    return;
+                }
+                res = add_fut => res,
+            };
+
+            match add_outcome {
                 Ok(resp) => {
                     if let Some(handle) = resp.into_handle() {
-                        let session_still_current = inner.session_generation.load(Ordering::Acquire)
-                            == session_gen_before
-                            && inner
-                                .session
-                                .read()
-                                .as_ref()
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &sess));
+                        let session_still_current =
+                            inner.session_generation.load(Ordering::Acquire) == session_gen_before
+                                && inner
+                                    .session
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &sess));
                         let (rec_opt, info_notify, orphan_cleanup) = {
                             let still_tracked = inner
                                 .torrents
@@ -1494,6 +1745,7 @@ impl TorrEngine {
                                 if entry.generation == wake_gen || entry.removed {
                                     entry.waking = false;
                                 }
+                                wake_guard.disarm();
                                 let cleanup = if !session_still_current || !still_tracked {
                                     Some(None)
                                 } else if entry
@@ -1515,6 +1767,8 @@ impl TorrEngine {
                                 (None, Arc::clone(&entry.info_notify), cleanup)
                             } else {
                                 entry.waking = false;
+                                entry.activate_cancel = None;
+                                wake_guard.disarm();
                                 entry.sync_from_handle(&handle);
                                 entry.stat = TorrentStat::TorrentWorking;
                                 let rec = if save_to_db && !inner.config.read_only {
@@ -1542,29 +1796,27 @@ impl TorrEngine {
                             cache.bind_torrent(&handle);
                         }
                         if let Some(rec) = rec_opt {
-                            let _ = inner.db.upsert_torrent(&rec);
+                            let _db_guard = inner.db_mutation_lock.lock();
+                            let still_valid = inner
+                                .torrents
+                                .get(&hash)
+                                .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc));
+                            if still_valid {
+                                let e = entry_arc.read();
+                                if !e.removed && e.saved_in_db {
+                                    drop(e);
+                                    let _ = inner.db.upsert_torrent(&rec);
+                                }
+                            }
                         }
                         engine.maybe_spawn_poster_enrichment(&entry_arc);
                     } else {
-                        let mut entry = entry_arc.write();
-                        if !entry.removed && entry.generation == wake_gen {
-                            entry.waking = false;
-                            entry.info_notify.notify_waiters();
-                        }
+                        drop(wake_guard);
                     }
                 }
                 Err(err) => {
                     warn!(%hash, error = %err, "background torrent activation failed");
-                    let mut entry = entry_arc.write();
-                    if !entry.removed && entry.generation == wake_gen {
-                        entry.waking = false;
-                        entry.stat = if entry.saved_in_db {
-                            TorrentStat::TorrentInDB
-                        } else {
-                            TorrentStat::TorrentClosed
-                        };
-                        entry.info_notify.notify_waiters();
-                    }
+                    drop(wake_guard);
                 }
             }
         });
@@ -1607,9 +1859,13 @@ impl TorrEngine {
                     handle: None,
                     file_map: Vec::new(),
                     file_stats_cache: Arc::from([]),
-                    preloaded_bytes: 0,
+                    preloaded_bytes: Arc::new(AtomicI64::new(0)),
                     preload_size: 0,
+                    preload_generation: 0,
+                    preload_file_id: None,
+                    preload_ranges: Vec::new(),
                     preload_cancel: None,
+                    activate_cancel: None,
                     last_active: Arc::new(AtomicI64::new(now)),
                     poster_lookup_started: false,
                     waking: false,
@@ -1658,7 +1914,6 @@ impl TorrEngine {
             if !meta.data.is_empty() {
                 entry.data = meta.data.to_owned();
             }
-            entry.saved_in_db |= meta.save_to_db;
             entry.last_active.store(now, Ordering::Release);
             entry.waking = false;
             entry.stat = TorrentStat::TorrentWorking;
@@ -1669,8 +1924,13 @@ impl TorrEngine {
         }
 
         if meta.save_to_db && !self.inner.config.read_only {
+            let _db_guard = self.inner.db_mutation_lock.lock();
             let rec = entry_arc.read().to_db_record();
             self.inner.db.upsert_torrent(&rec)?;
+            let mut entry = entry_arc.write();
+            if !entry.removed {
+                entry.saved_in_db = true;
+            }
         }
 
         self.maybe_spawn_poster_enrichment(&entry_arc);
@@ -1706,6 +1966,8 @@ impl TorrEngine {
             ConcurrentWake(u64),
         }
 
+        let wait_timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_timeout_secs);
         let info_notify = Arc::clone(&entry_arc.read().info_notify);
         let (info_bytes, trackers, saved_in_db, wake_gen) = loop {
             let notified = info_notify.notified();
@@ -1716,6 +1978,7 @@ impl TorrEngine {
                 let mut entry = entry_arc.write();
                 if entry.removed {
                     entry.waking = false;
+                    entry.info_notify.notify_waiters();
                     bail!("torrent {key} was removed");
                 }
                 if entry.cleanup_pending > 0 {
@@ -1723,6 +1986,7 @@ impl TorrEngine {
                 } else if entry.handle.is_some() {
                     if already_claimed {
                         entry.waking = false;
+                        entry.info_notify.notify_waiters();
                     }
                     let cache = entry
                         .id20
@@ -1745,17 +2009,27 @@ impl TorrEngine {
             };
 
             if let Some(reason) = wait_reason {
-                let timeout_secs = self
-                    .inner
-                    .settings
-                    .read()
-                    .torrent_disconnect_timeout
-                    .max(5) as u64;
-                let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), notified).await;
+                if tokio::time::Instant::now() >= deadline {
+                    if already_claimed {
+                        let mut entry = entry_arc.write();
+                        entry.waking = false;
+                        entry.info_notify.notify_waiters();
+                    }
+                    bail!("timed out waiting for torrent {key} wake");
+                }
+                let timed_out = tokio::time::timeout_at(deadline, notified).await.is_err();
                 match reason {
                     WakeWaitReason::Cleanup => {
                         if entry_arc.read().removed {
                             bail!("torrent {key} was removed while waiting for cleanup");
+                        }
+                        if timed_out {
+                            if already_claimed {
+                                let mut entry = entry_arc.write();
+                                entry.waking = false;
+                                entry.info_notify.notify_waiters();
+                            }
+                            bail!("timed out waiting for torrent {key} cleanup");
                         }
                     }
                     WakeWaitReason::ConcurrentWake(observed_gen) => {
@@ -1773,38 +2047,22 @@ impl TorrEngine {
                         if !entry.waking || entry.generation != observed_gen {
                             bail!("concurrent wake for {key} was interrupted before completing");
                         }
+                        if timed_out {
+                            bail!("timed out waiting for concurrent wake of {key}");
+                        }
                     }
                 }
             }
         };
 
-        let clear_waking_err = |entry_arc: &Arc<RwLock<ManagedEntry>>| {
-            let mut entry = entry_arc.write();
-            if entry.removed {
-                entry.waking = false;
-                entry.info_notify.notify_waiters();
-                return;
-            }
-            if entry.generation != wake_gen {
-                return;
-            }
-            entry.waking = false;
-            entry.stat = if entry.saved_in_db {
-                TorrentStat::TorrentInDB
-            } else {
-                TorrentStat::TorrentClosed
-            };
-            entry.info_notify.notify_waiters();
+        let mut wake_guard = WakeClaimGuard {
+            entry: Arc::clone(&entry_arc),
+            wake_gen,
+            armed: true,
         };
 
         let session_gen_before = self.inner.session_generation.load(Ordering::Acquire);
-        let sess = match self.ensure_session().await {
-            Ok(s) => s,
-            Err(err) => {
-                clear_waking_err(&entry_arc);
-                return Err(err);
-            }
-        };
+        let sess = self.ensure_session().await?;
         if self.inner.session_generation.load(Ordering::Acquire) != session_gen_before
             || self
                 .inner
@@ -1813,7 +2071,6 @@ impl TorrEngine {
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &sess))
         {
-            clear_waking_err(&entry_arc);
             bail!("librqbit session hot-restarted while waking torrent {key}");
         }
         let (add_src, opt_trackers) = if !info_bytes.is_empty() {
@@ -1831,28 +2088,12 @@ impl TorrEngine {
             let (m, t) = self.prepare_magnet_for_mode(&magnet, Some(&key), &trackers);
             (AddTorrent::Url(Cow::Owned(m)), t)
         };
-        let opts = match self.build_add_options(Some(&key), opt_trackers) {
-            Ok(o) => o,
-            Err(err) => {
-                clear_waking_err(&entry_arc);
-                return Err(err);
-            }
-        };
+        let opts = self.build_add_options(Some(&key), opt_trackers)?;
 
-        let resp = match sess.add_torrent(add_src, Some(opts)).await {
-            Ok(r) => r,
-            Err(err) => {
-                clear_waking_err(&entry_arc);
-                return Err(err);
-            }
-        };
-        let handle = match resp.into_handle() {
-            Some(h) => h,
-            None => {
-                clear_waking_err(&entry_arc);
-                bail!("librqbit did not return handle while waking torrent");
-            }
-        };
+        let resp = sess.add_torrent(add_src, Some(opts)).await?;
+        let handle = resp
+            .into_handle()
+            .context("librqbit did not return handle while waking torrent")?;
 
         let session_still_current = self.inner.session_generation.load(Ordering::Acquire)
             == session_gen_before
@@ -1873,6 +2114,7 @@ impl TorrEngine {
                 if entry.generation == wake_gen || entry.removed {
                     entry.waking = false;
                 }
+                wake_guard.disarm();
                 entry.info_notify.notify_waiters();
                 let orphan_cleanup = if !session_still_current || !still_tracked {
                     Some(None)
@@ -1902,6 +2144,7 @@ impl TorrEngine {
                 } else {
                     TorrentStat::TorrentClosed
                 };
+                wake_guard.disarm();
                 entry.info_notify.notify_waiters();
                 Some((
                     format!("librqbit session hot-restarted while waking torrent {key}"),
@@ -1911,27 +2154,35 @@ impl TorrEngine {
                 entry.waking = false;
                 entry.stat = TorrentStat::TorrentWorking;
                 entry.sync_from_handle(&handle);
+                wake_guard.disarm();
                 entry.info_notify.notify_waiters();
                 None
             }
         };
         if let Some((reason, orphan_cleanup)) = stale_outcome {
             if let Some(pre_guard) = orphan_cleanup {
-                self.cleanup_stale_orphan(
-                    &key,
-                    &sess,
-                    session_still_current,
-                    handle,
-                    pre_guard,
-                )
-                .await;
+                self.cleanup_stale_orphan(&key, &sess, session_still_current, handle, pre_guard)
+                    .await;
             }
             bail!(reason);
         }
 
         if saved_in_db && !self.inner.config.read_only {
-            let rec = entry_arc.read().to_db_record();
-            let _ = self.inner.db.upsert_torrent(&rec);
+            let _db_guard = self.inner.db_mutation_lock.lock();
+            let still_valid = self
+                .inner
+                .torrents
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc));
+            if still_valid {
+                let rec_opt = {
+                    let e = entry_arc.read();
+                    (!e.removed && e.saved_in_db).then(|| e.to_db_record())
+                };
+                if let Some(rec) = rec_opt {
+                    let _ = self.inner.db.upsert_torrent(&rec);
+                }
+            }
         }
 
         self.maybe_spawn_poster_enrichment(&entry_arc);
@@ -1953,7 +2204,11 @@ impl TorrEngine {
     /// Returns torrent status and triggers background metadata/session wake if dormant (Go `GetTorrent` parity).
     pub fn get_or_wake_status(&self, hash: &str) -> Option<TorrentStatus> {
         let key = hash.to_ascii_lowercase();
-        let entry_arc = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value()))?;
+        let entry_arc = self
+            .inner
+            .torrents
+            .get(&key)
+            .map(|e| Arc::clone(e.value()))?;
 
         let should_wake = {
             let mut entry = entry_arc.write();
@@ -1986,9 +2241,7 @@ impl TorrEngine {
     }
 
     pub fn has_torrent(&self, hash: &str) -> bool {
-        self.inner
-            .torrents
-            .contains_key(&hash.to_ascii_lowercase())
+        self.inner.torrents.contains_key(&hash.to_ascii_lowercase())
     }
 
     pub fn list_torrents(&self) -> Vec<TorrentStatus> {
@@ -2023,12 +2276,16 @@ impl TorrEngine {
         data: &str,
     ) -> anyhow::Result<Option<TorrentStatus>> {
         let key = hash.to_ascii_lowercase();
+        let _db_guard = self.inner.db_mutation_lock.lock();
         let Some(entry_arc) = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value())) else {
             return Ok(None);
         };
 
         let (rec_opt, status) = {
             let mut entry = entry_arc.write();
+            if entry.removed {
+                return Ok(None);
+            }
             if !title.is_empty() {
                 entry.title = title.to_owned();
             }
@@ -2070,6 +2327,7 @@ impl TorrEngine {
             let mut entry = entry_arc.write();
             entry.generation = entry.generation.wrapping_add(1);
             entry.waking = false;
+            entry.cancel_activate();
             let old_handle = entry.handle.take();
             entry.cleanup_pending += 1;
             let guard = EntryCleanupGuard {
@@ -2084,7 +2342,7 @@ impl TorrEngine {
             entry.info_notify.notify_waiters();
             let sets = self.inner.settings.read();
             let remove_dir = if sets.use_disk && sets.remove_cache_on_drop {
-                disk_torrent_dir(&sets, &key)
+                disk_torrent_dir(&self.inner.config, &sets, &key)
             } else {
                 None
             };
@@ -2155,6 +2413,7 @@ impl TorrEngine {
             let mut entry = entry_arc.write();
             entry.removed = true;
             entry.waking = false;
+            entry.cancel_activate();
             entry.generation = entry.generation.wrapping_add(1);
             entry.info_notify.notify_waiters();
         }
@@ -2168,17 +2427,22 @@ impl TorrEngine {
             false
         };
 
-        if (existed || removed_map) && !self.inner.torrents.contains_key(&key) {
+        if !self.inner.torrents.contains_key(&key) {
             if !self.inner.config.read_only {
-                let _ = self.inner.db.remove_torrent(&key);
+                let _db_guard = self.inner.db_mutation_lock.lock();
+                if !self.inner.torrents.contains_key(&key) {
+                    self.inner.db.remove_torrent(&key)?;
+                }
             }
 
-            let sets = self.inner.settings.read().clone();
-            if let Some(dir) = disk_torrent_dir(&sets, &key)
-                && (sets.use_disk || dir.exists())
-                && dir.exists()
-            {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
+            if existed || removed_map {
+                let sets = self.inner.settings.read().clone();
+                if let Some(dir) = disk_torrent_dir(&self.inner.config, &sets, &key)
+                    && (sets.use_disk || dir.exists())
+                    && dir.exists()
+                {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                }
             }
         }
 
@@ -2221,12 +2485,7 @@ impl TorrEngine {
         ts_file_id: i32,
     ) -> anyhow::Result<(MappedTorrentFile, i64)> {
         let key = hash.to_ascii_lowercase();
-        let timeout_secs = self
-            .inner
-            .settings
-            .read()
-            .torrent_disconnect_timeout
-            .max(5) as u64;
+        let timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
         let _ = self
             .wait_for_info(&key, Duration::from_secs(timeout_secs))
             .await?;
@@ -2276,12 +2535,7 @@ impl TorrEngine {
         explicit_end: Option<u64>,
     ) -> anyhow::Result<(FileStream, MappedTorrentFile, i64)> {
         let key = hash.to_ascii_lowercase();
-        let timeout_secs = self
-            .inner
-            .settings
-            .read()
-            .torrent_disconnect_timeout
-            .max(5) as u64;
+        let timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
         let _ = self
             .wait_for_info(&key, Duration::from_secs(timeout_secs))
             .await?;
@@ -2296,11 +2550,11 @@ impl TorrEngine {
         let (handle, mapped, timestamp) = {
             let mut entry = entry_arc.write();
             entry.last_active.store(unix_now(), Ordering::Release);
-            // If an explicit playback seek arrives while a background byte-0 preload is active,
-            // drop the stale preload stream so it doesn't halve the reader window or pull old pieces.
+            // Drop any active background preload whenever playback opens (including byte 0),
+            // skipping only tiny bounded header/footer probes so they don't abort a preload.
             let is_bounded_probe = explicit_end
                 .is_some_and(|end| end >= start_pos && end - start_pos < 2 * 1024 * 1024);
-            if start_pos > 0 && !is_bounded_probe {
+            if !is_bounded_probe {
                 entry.cancel_preload();
             }
             let handle = entry
@@ -2324,7 +2578,8 @@ impl TorrEngine {
         };
 
         let sets = self.inner.settings.read().clone();
-        let full_lookahead = scaled_cache_pct(sets.cache_size, sets.reader_read_a_head.clamp(5, 100));
+        let full_lookahead =
+            scaled_cache_pct(sets.cache_size, sets.reader_read_a_head.clamp(5, 100));
         let lookahead = match explicit_end {
             Some(end) if end >= start_pos => {
                 // Keep short bounded probe ranges (e.g. 64 KiB header/footer probes) tight
@@ -2342,13 +2597,24 @@ impl TorrEngine {
     }
 
     /// Ensures the torrent is active and its metadata (`file_map`) is available within `timeout`.
-    pub async fn wait_for_info(&self, hash: &str, timeout: Duration) -> anyhow::Result<TorrentStatus> {
+    pub async fn wait_for_info(
+        &self,
+        hash: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<TorrentStatus> {
         let key = hash.to_ascii_lowercase();
-        let _ = self.wake_torrent(&key).await?;
-
         let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, self.wake_torrent(&key)).await {
+            Ok(res) => {
+                let _ = res?;
+            }
+            Err(_) => bail!("timeout waiting for torrent {key} metadata"),
+        }
+
         loop {
-            let info_notify = if let Some(entry_arc) = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value())) {
+            let info_notify = if let Some(entry_arc) =
+                self.inner.torrents.get(&key).map(|e| Arc::clone(e.value()))
+            {
                 let mut entry = entry_arc.write();
                 if let Some(handle) = entry.handle.clone() {
                     entry.sync_from_handle(&handle);
@@ -2374,6 +2640,64 @@ impl TorrEngine {
         }
     }
 
+    async fn warm_preload_segment(
+        &self,
+        ctx: &PreloadSegmentCtx<'_>,
+        start_pos: u64,
+        target_end: u64,
+        total_read_acc: &mut u64,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), bool> {
+        let span = target_end.saturating_sub(start_pos);
+        if span == 0 {
+            return Ok(());
+        }
+        let lookahead = ctx
+            .piece_len
+            .saturating_mul(4)
+            .clamp(4 * 1024 * 1024, 16 * 1024 * 1024)
+            .min(span);
+        let mut stream = ctx
+            .handle
+            .clone()
+            .stream_with_bounds_at(ctx.rqbit_id, start_pos, lookahead, Some(target_end))
+            .await
+            .map_err(|_| true)?;
+
+        let mut seg_read = 0u64;
+        let mut last_sync = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        while seg_read < span {
+            let max_chunk = (span - seg_read).min(buf.len() as u64) as usize;
+            tokio::select! {
+                _ = cancel_rx.changed() => return Err(false),
+                res = stream.read(&mut buf[..max_chunk]) => {
+                    match res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if *cancel_rx.borrow() {
+                                return Err(false);
+                            }
+                            seg_read += n as u64;
+                            *total_read_acc += n as u64;
+                            if seg_read.saturating_sub(last_sync) >= 1024 * 1024 || seg_read >= span {
+                                last_sync = seg_read;
+                                let cached = self
+                                    .get_ram_cache_for_hash(ctx.key)
+                                    .map(|c| c.cached_bytes_in_file_ranges(ctx.rqbit_id, ctx.all_ranges))
+                                    .unwrap_or(*total_read_acc);
+                                ctx.preload_atomic
+                                    .fetch_max(cached.min(i64::MAX as u64) as i64, Ordering::AcqRel);
+                            }
+                        }
+                        Err(_) => return Err(true),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Spawns a bounded background preload of the requested file according to `PreloadCache`.
     pub fn preload(&self, hash: &str, ts_file_id: i32) {
         let sets = self.inner.settings.read().clone();
@@ -2385,75 +2709,187 @@ impl TorrEngine {
         let key = hash.to_ascii_lowercase();
 
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        if let Some(entry_arc) = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value())) {
+        let Some(entry_arc) = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value())) else {
+            return;
+        };
+        let (my_gen, preload_atomic) = {
             let mut entry = entry_arc.write();
+            if entry.removed {
+                return;
+            }
             entry.cancel_preload();
             entry.preload_size = target_bytes as i64;
             entry.preload_cancel = Some(cancel_tx);
-        }
+            (entry.preload_generation, Arc::clone(&entry.preloaded_bytes))
+        };
 
         let engine = self.clone();
         tokio::spawn(async move {
             let file_id = if ts_file_id <= 0 { 1 } else { ts_file_id };
+            let finalize_error = |entry_arc: &Arc<RwLock<ManagedEntry>>| {
+                let mut entry = entry_arc.write();
+                if entry.preload_generation == my_gen {
+                    entry.preload_size = 0;
+                    entry.preload_file_id = None;
+                    entry.preload_ranges.clear();
+                    entry.preloaded_bytes.store(0, Ordering::Release);
+                    entry.preload_cancel = None;
+                }
+            };
+
             if *cancel_rx.borrow() {
+                let mut entry = entry_arc.write();
+                if entry.preload_generation == my_gen {
+                    entry.preload_cancel = None;
+                }
                 return;
             }
-            if let Ok((mut stream, mapped, _)) = engine.open_stream_with_info(&key, file_id).await {
-                let goal = target_bytes.min(mapped.length.max(0) as u64);
-                if let Some(entry_arc) = engine.inner.torrents.get(&key) {
+
+            let timeout_secs = engine
+                .inner
+                .settings
+                .read()
+                .torrent_disconnect_timeout
+                .max(5) as u64;
+            let info_res = tokio::select! {
+                _ = cancel_rx.changed() => {
                     let mut entry = entry_arc.write();
-                    if !*cancel_rx.borrow() {
-                        entry.preload_size = goal as i64;
+                    if entry.preload_generation == my_gen {
+                        entry.preload_cancel = None;
                     }
+                    return;
                 }
-                let mut total_read = 0u64;
-                let mut read_failed = false;
-                let mut buf = vec![0u8; 64 * 1024];
-                while total_read < goal {
-                    let max_chunk = (goal - total_read).min(buf.len() as u64) as usize;
-                    tokio::select! {
-                        _ = cancel_rx.changed() => break,
-                        res = stream.read(&mut buf[..max_chunk]) => {
-                            match res {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if *cancel_rx.borrow() {
-                                        break;
-                                    }
-                                    total_read += n as u64;
-                                    if let Some(entry_arc) = engine.inner.torrents.get(&key) {
-                                        entry_arc.write().preloaded_bytes = total_read as i64;
-                                    }
-                                }
-                                Err(_) => {
-                                    read_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                res = engine.wait_for_info(&key, Duration::from_secs(timeout_secs)) => res,
+            };
+            if info_res.is_err() {
+                if !*cancel_rx.borrow() {
+                    finalize_error(&entry_arc);
                 }
-                if !read_failed
-                    && !*cancel_rx.borrow()
-                    && let Some(entry_arc) = engine.inner.torrents.get(&key)
-                {
-                    let mut entry = entry_arc.write();
-                    entry.preloaded_bytes = entry.preload_size;
-                    entry.preload_cancel = None;
-                } else if read_failed
-                    && !*cancel_rx.borrow()
-                    && let Some(entry_arc) = engine.inner.torrents.get(&key)
-                {
-                    let mut entry = entry_arc.write();
+                return;
+            }
+
+            let meta_opt = {
+                let entry = entry_arc.read();
+                if entry.removed || entry.preload_generation != my_gen || *cancel_rx.borrow() {
+                    None
+                } else {
+                    let mapped = if entry.file_map.len() == 1 && file_id <= 1 {
+                        entry.file_map.first().cloned()
+                    } else {
+                        entry.file_map.iter().find(|f| f.ts_id == file_id).cloned()
+                    };
+                    entry.handle.clone().zip(mapped)
+                }
+            };
+            let Some((handle, mapped)) = meta_opt else {
+                if !*cancel_rx.borrow() {
+                    finalize_error(&entry_arc);
+                }
+                return;
+            };
+
+            let file_len = mapped.length.max(0) as u64;
+            let goal = target_bytes.min(file_len);
+            if goal == 0 {
+                let mut entry = entry_arc.write();
+                if entry.preload_generation == my_gen {
                     entry.preload_size = 0;
-                    entry.preloaded_bytes = 0;
+                    entry.preload_file_id = None;
+                    entry.preload_ranges.clear();
+                    entry.preloaded_bytes.store(0, Ordering::Release);
                     entry.preload_cancel = None;
                 }
-            } else if !*cancel_rx.borrow()
-                && let Some(entry_arc) = engine.inner.torrents.get(&key)
+                return;
+            }
+
+            let piece_len = handle
+                .with_metadata(|m| m.lengths().default_piece_length() as u64)
+                .unwrap_or(1024 * 1024)
+                .max(1);
+            let tail_bytes = if file_len > goal {
+                piece_len
+                    .max(8 * 1024 * 1024)
+                    .min(goal / 4)
+                    .min(file_len / 2)
+            } else {
+                0
+            };
+            let head_goal = goal.saturating_sub(tail_bytes);
+            let mut ranges = Vec::with_capacity(2);
+            if head_goal > 0 {
+                ranges.push((0u64, head_goal));
+            }
+            if tail_bytes > 0 {
+                ranges.push((file_len - tail_bytes, file_len));
+            }
+
             {
                 let mut entry = entry_arc.write();
+                if entry.removed || entry.preload_generation != my_gen || *cancel_rx.borrow() {
+                    return;
+                }
+                entry.preload_size = goal as i64;
+                entry.preload_file_id = Some(mapped.rqbit_id);
+                entry.preload_ranges = ranges.clone();
+            }
+
+            let mut total_read = 0u64;
+            let mut read_failed = false;
+            let seg_ctx = PreloadSegmentCtx {
+                key: &key,
+                handle: &handle,
+                rqbit_id: mapped.rqbit_id,
+                piece_len,
+                all_ranges: &ranges,
+                preload_atomic: &preload_atomic,
+            };
+
+            if head_goal > 0
+                && let Err(failed) = engine
+                    .warm_preload_segment(&seg_ctx, 0, head_goal, &mut total_read, &mut cancel_rx)
+                    .await
+            {
+                read_failed = failed;
+            }
+
+            if !read_failed
+                && !*cancel_rx.borrow()
+                && tail_bytes > 0
+                && let Err(failed) = engine
+                    .warm_preload_segment(
+                        &seg_ctx,
+                        file_len - tail_bytes,
+                        file_len,
+                        &mut total_read,
+                        &mut cancel_rx,
+                    )
+                    .await
+            {
+                read_failed = failed;
+            }
+
+            let final_cached = engine
+                .get_ram_cache_for_hash(&key)
+                .map(|c| c.cached_bytes_in_file_ranges(mapped.rqbit_id, &ranges))
+                .unwrap_or(total_read)
+                .min(goal) as i64;
+
+            let mut entry = entry_arc.write();
+            if entry.preload_generation != my_gen {
+                return;
+            }
+            if read_failed && !*cancel_rx.borrow() {
                 entry.preload_size = 0;
+                entry.preload_file_id = None;
+                entry.preload_ranges.clear();
+                entry.preloaded_bytes.store(0, Ordering::Release);
+                entry.preload_cancel = None;
+            } else if !*cancel_rx.borrow() {
+                entry
+                    .preloaded_bytes
+                    .fetch_max(final_cached, Ordering::AcqRel);
+                entry.preload_cancel = None;
+            } else {
                 entry.preload_cancel = None;
             }
         });
@@ -2465,15 +2901,22 @@ impl TorrEngine {
             bail!("read-only DB mode");
         }
         let key = hash.to_ascii_lowercase();
+        let _db_guard = self.inner.db_mutation_lock.lock();
         let Some(entry_arc) = self.inner.torrents.get(&key).map(|e| Arc::clone(e.value())) else {
             return Ok(false);
         };
         let rec = {
-            let mut entry = entry_arc.write();
-            entry.saved_in_db = true;
+            let entry = entry_arc.read();
+            if entry.removed {
+                return Ok(false);
+            }
             entry.to_db_record()
         };
         self.inner.db.upsert_torrent(&rec)?;
+        let mut entry = entry_arc.write();
+        if !entry.removed {
+            entry.saved_in_db = true;
+        }
         Ok(true)
     }
 
@@ -2521,7 +2964,7 @@ impl TorrEngine {
             .map(|e| e.key().clone())
             .collect();
         for hash in hashes {
-            let _ = self.remove_torrent(&hash).await?;
+            self.remove_torrent(&hash).await?;
         }
         Ok(())
     }
@@ -2561,7 +3004,9 @@ impl TorrEngine {
                 }
                 continue;
             }
-            self.inner.torrents.insert(key, Arc::new(RwLock::new(entry)));
+            self.inner
+                .torrents
+                .insert(key, Arc::new(RwLock::new(entry)));
             added += 1;
         }
         Ok(added)
@@ -2623,9 +3068,9 @@ impl TorrEngine {
         if self.inner.isolated_test_mode {
             return;
         }
-        let lookup_title = {
+        let (key, lookup_title) = {
             let mut entry = entry_arc.write();
-            if !entry.poster.trim().is_empty() || entry.poster_lookup_started {
+            if entry.removed || !entry.poster.trim().is_empty() || entry.poster_lookup_started {
                 return;
             }
             let raw = if !entry.title.trim().is_empty() {
@@ -2640,7 +3085,7 @@ impl TorrEngine {
                 return;
             }
             entry.poster_lookup_started = true;
-            raw
+            (entry.hash.clone(), raw)
         };
 
         let inner = Arc::clone(&self.inner);
@@ -2654,9 +3099,17 @@ impl TorrEngine {
             else {
                 return;
             };
+            let _db_guard = inner.db_mutation_lock.lock();
+            let still_current = inner
+                .torrents
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc));
+            if !still_current {
+                return;
+            }
             let rec_opt = {
                 let mut entry = entry_arc.write();
-                if !entry.poster.trim().is_empty() {
+                if entry.removed || !entry.poster.trim().is_empty() {
                     return;
                 }
                 entry.poster = poster_url;
@@ -2769,16 +3222,17 @@ impl TorrEngine {
         trackers: Option<Vec<String>>,
     ) -> anyhow::Result<AddTorrentOptions> {
         let sets = self.inner.settings.read().clone();
-        let use_disk = sets.use_disk && !sets.torrents_save_path.trim().is_empty();
+        let save_root = resolve_save_root(&self.inner.config, &sets);
+        let use_disk = sets.use_disk && save_root.is_some();
 
         let (storage_factory, output_folder) = if use_disk {
+            let root = save_root.expect("checked is_some");
             let folder = match hash_hint {
-                Some(h) => Path::new(sets.torrents_save_path.trim()).join(h),
-                None => PathBuf::from(sets.torrents_save_path.trim()),
+                Some(h) => root.join(h),
+                None => root,
             };
-            std::fs::create_dir_all(&folder).with_context(|| {
-                format!("create disk torrent dir {}", folder.display())
-            })?;
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("create disk torrent dir {}", folder.display()))?;
             (
                 Some(FilesystemStorageFactory::default().boxed()),
                 Some(folder.to_string_lossy().into_owned()),
@@ -2852,7 +3306,8 @@ impl TorrEngine {
         let mut combined = parse_tracker_list(&sets.default_trackers);
         let url = sets.trackers_list_url.trim();
         if !url.is_empty()
-            && let Some((cached_url, cached_list)) = self.inner.fetched_trackers_cache.read().as_ref()
+            && let Some((cached_url, cached_list)) =
+                self.inner.fetched_trackers_cache.read().as_ref()
             && cached_url == url
         {
             for item in cached_list {
@@ -3081,7 +3536,8 @@ fn build_magnet_uri(hash: &str, trackers: &[String]) -> String {
     for tr in trackers {
         let trimmed = tr.trim();
         if !trimmed.is_empty() {
-            let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
             uri.push_str("&tr=");
             uri.push_str(&encoded);
         }
@@ -3130,7 +3586,9 @@ fn compare_torrent_paths(first: &str, second: &str) -> std::cmp::Ordering {
     while prefix_len > 0 && a[prefix_len - 1].is_ascii_digit() {
         prefix_len -= 1;
     }
-    while prefix_len > 0 && (!first.is_char_boundary(prefix_len) || !second.is_char_boundary(prefix_len)) {
+    while prefix_len > 0
+        && (!first.is_char_boundary(prefix_len) || !second.is_char_boundary(prefix_len))
+    {
         prefix_len -= 1;
     }
     let rem_a = &first[prefix_len..];
@@ -3159,7 +3617,9 @@ fn positive_kib_to_bps(kib_per_sec: i32) -> Option<NonZeroU32> {
     if kib_per_sec <= 0 {
         return None;
     }
-    let bps = (kib_per_sec as u64).saturating_mul(1024).min(u32::MAX as u64) as u32;
+    let bps = (kib_per_sec as u64)
+        .saturating_mul(1024)
+        .min(u32::MAX as u64) as u32;
     NonZeroU32::new(bps)
 }
 
@@ -3184,7 +3644,6 @@ fn parse_tracker_list(raw: &str) -> Vec<String> {
     }
     out
 }
-
 
 /// Resolves effective tracker list under Go `RetrackersMode` (`0`=None, `1`=Add, `2`=Remove, `3`=Replace).
 pub fn resolve_effective_trackers(
@@ -3261,21 +3720,42 @@ fn strip_magnet_trackers(url: &str, hash: Option<&str>) -> String {
     }
 }
 
-fn resolve_default_output_dir(sets: &BTSets, data_dir: &Path) -> PathBuf {
+struct PreloadSegmentCtx<'a> {
+    key: &'a str,
+    handle: &'a ManagedTorrentHandle,
+    rqbit_id: usize,
+    piece_len: u64,
+    all_ranges: &'a [(u64, u64)],
+    preload_atomic: &'a Arc<AtomicI64>,
+}
+
+pub(crate) fn resolve_save_root(config: &AppConfig, sets: &BTSets) -> Option<PathBuf> {
     let trimmed = sets.torrents_save_path.trim();
-    if sets.use_disk && !trimmed.is_empty() {
-        PathBuf::from(trimmed)
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if config.embedded_android && path.is_relative() {
+        Some(config.data_dir.join(path))
     } else {
-        data_dir.join(".session-scratch")
+        Some(path.to_path_buf())
     }
 }
 
-async fn validate_torrents_save_path(sets: &BTSets) -> anyhow::Result<()> {
-    let trimmed = sets.torrents_save_path.trim();
-    if trimmed.is_empty() {
-        bail!("TorrentsSavePath must not be empty when UseDisk is enabled");
+fn resolve_default_output_dir(config: &AppConfig, sets: &BTSets) -> PathBuf {
+    if sets.use_disk
+        && let Some(root) = resolve_save_root(config, sets)
+    {
+        root
+    } else {
+        config.data_dir.join(".session-scratch")
     }
-    let dir = PathBuf::from(trimmed);
+}
+
+async fn validate_torrents_save_path(config: &AppConfig, sets: &BTSets) -> anyhow::Result<()> {
+    let Some(dir) = resolve_save_root(config, sets) else {
+        bail!("TorrentsSavePath must not be empty when UseDisk is enabled");
+    };
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("failed to create TorrentsSavePath {}", dir.display()))?;
@@ -3287,13 +3767,11 @@ async fn validate_torrents_save_path(sets: &BTSets) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn disk_torrent_dir(sets: &BTSets, hash: &str) -> Option<PathBuf> {
-    let trimmed = sets.torrents_save_path.trim();
-    if trimmed.is_empty() || !is_hex_hash(hash) {
-        None
-    } else {
-        Some(Path::new(trimmed).join(hash.to_ascii_lowercase()))
+fn disk_torrent_dir(config: &AppConfig, sets: &BTSets, hash: &str) -> Option<PathBuf> {
+    if !is_hex_hash(hash) {
+        return None;
     }
+    resolve_save_root(config, sets).map(|root| root.join(hash.to_ascii_lowercase()))
 }
 
 /// Parses a bare 40-char infohash, `magnet:` URI, or HTTP(S) URL into normalized fields.
@@ -3323,7 +3801,8 @@ pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "xt" => {
-                    if let Some(rest) = v.strip_prefix("urn:btih:")
+                    if let Some(rest) = v
+                        .strip_prefix("urn:btih:")
                         .or_else(|| v.strip_prefix("URN:BTIH:"))
                     {
                         if is_hex_hash(rest) {
@@ -3459,7 +3938,10 @@ mod tests {
     fn parses_bare_hash_magnet_and_base32_links() {
         let bare = "08ADA5A7A6183AAE1E09D831DF6748D566095A10";
         let p = parse_link(bare).expect("bare");
-        assert_eq!(p.hash.as_deref(), Some("08ada5a7a6183aae1e09d831df6748d566095a10"));
+        assert_eq!(
+            p.hash.as_deref(),
+            Some("08ada5a7a6183aae1e09d831df6748d566095a10")
+        );
         assert!(p.normalized_url.starts_with("magnet:?xt=urn:btih:"));
 
         let mag = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=http%3A%2F%2Fexample.com%2Fann";
@@ -3470,7 +3952,10 @@ mod tests {
         // Base32 Sintel hash
         let b32 = "magnet:?xt=urn:btih:BCW2LJ5GDA5K4HQJ3AY56Z2I2VTASWQQ";
         let pb = parse_link(b32).expect("base32");
-        assert_eq!(pb.hash.as_deref(), Some("08ada5a7a6183aae1e09d831df6748d566095a10"));
+        assert_eq!(
+            pb.hash.as_deref(),
+            Some("08ada5a7a6183aae1e09d831df6748d566095a10")
+        );
     }
 
     #[tokio::test]
@@ -3500,9 +3985,8 @@ mod tests {
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets = db.load_btsets().expect("sets");
         let sets_lock = Arc::new(RwLock::new(sets));
-        let engine =
-            TorrEngine::new_isolated_for_tests(cfg.clone(), db.clone(), sets_lock.clone())
-                .expect("engine");
+        let engine = TorrEngine::new_isolated_for_tests(cfg.clone(), db.clone(), sets_lock.clone())
+            .expect("engine");
 
         let (torrent_bytes, expected_hash) =
             build_minimal_single_file_torrent("sample.mkv", &vec![0xCDu8; 32 * 1024]);
@@ -3520,7 +4004,10 @@ mod tests {
         assert_eq!(status.file_stats[0].path, "sample.mkv");
 
         // Persisted in redb
-        let stored = db.get_torrent(&expected_hash).expect("get").expect("present");
+        let stored = db
+            .get_torrent(&expected_hash)
+            .expect("get")
+            .expect("present");
         assert!(!stored.info_bytes.is_empty());
 
         // Cache state telemetry available
@@ -3616,7 +4103,8 @@ mod tests {
         assert!(http_link.hash.is_none());
         assert_eq!(http_link.normalized_url, "https://example.com/file.torrent");
 
-        let trackers = parse_tracker_list("udp://t1.example:6969/announce\nnot-a-url\nhttp://t2.example/ann");
+        let trackers =
+            parse_tracker_list("udp://t1.example:6969/announce\nnot-a-url\nhttp://t2.example/ann");
         assert_eq!(trackers.len(), 2);
 
         let dir = tempdir().expect("tempdir");
@@ -3656,7 +4144,13 @@ mod tests {
 
         // set_torrent updates metadata; save_torrent_to_db persists
         let updated = engine
-            .set_torrent(&hash, "Updated Title", "https://img/p.jpg", "tv", "{\"k\":1}")
+            .set_torrent(
+                &hash,
+                "Updated Title",
+                "https://img/p.jpg",
+                "tv",
+                "{\"k\":1}",
+            )
             .expect("set")
             .expect("found");
         assert_eq!(updated.title, "Updated Title");
@@ -3764,7 +4258,10 @@ mod tests {
         let db2 = TorrDb::open(dir2.path(), false).expect("db2");
         let sets_lock2 = Arc::new(RwLock::new(db2.load_btsets().expect("sets2")));
         let engine2 = TorrEngine::new_isolated_for_tests(cfg2, db2, sets_lock2).expect("engine2");
-        let sess2 = engine2.ensure_session().await.expect("bind explicit free port");
+        let sess2 = engine2
+            .ensure_session()
+            .await
+            .expect("bind explicit free port");
         assert_eq!(sess2.listen_addr().map(|a| a.port()), Some(free_port));
         engine2.stop().await;
     }
@@ -3811,7 +4308,11 @@ mod tests {
             .expect("add bytes");
 
         let hash_dir = save_dir.join(&hash);
-        assert!(hash_dir.exists(), "expected per-hash dir {}", hash_dir.display());
+        assert!(
+            hash_dir.exists(),
+            "expected per-hash dir {}",
+            hash_dir.display()
+        );
         assert!(!save_dir.join("disk_folder_test.mkv").exists());
 
         assert!(engine.drop_torrent(&hash).await.expect("drop"));
@@ -3829,7 +4330,8 @@ mod tests {
         let (torrent_bytes, hash) = build_minimal_single_file_torrent("tiny_preload.mkv", &payload);
 
         let seeder_dir = tempdir().expect("seeder_dir");
-        std::fs::write(seeder_dir.path().join("tiny_preload.mkv"), &payload).expect("write payload");
+        std::fs::write(seeder_dir.path().join("tiny_preload.mkv"), &payload)
+            .expect("write payload");
         let seeder = librqbit::Session::new_with_opts(
             seeder_dir.path().to_path_buf(),
             librqbit::SessionOptions {
@@ -3870,8 +4372,13 @@ mod tests {
             .expect("add seeder")
             .into_handle()
             .expect("seeder handle");
-        seeder_handle.wait_until_completed().await.expect("seeder done");
+        let t_test = std::time::Instant::now();
+        seeder_handle
+            .wait_until_completed()
+            .await
+            .expect("seeder done");
         let seeder_addr = seeder.listen_addr().expect("seeder addr");
+        eprintln!("PRELOAD_DBG seeder ready at {:?}", t_test.elapsed());
 
         let dir = tempdir().expect("client_dir");
         let cfg = Arc::new(AppConfig {
@@ -3971,8 +4478,10 @@ mod tests {
             let bytes = created.as_bytes().expect("as_bytes").to_vec();
             let file_map = parse_file_map_from_torrent_bytes(&bytes);
             assert_eq!(file_map.len(), 3);
-            let names: Vec<(i32, &str)> =
-                file_map.iter().map(|f| (f.ts_id, f.path.as_str())).collect();
+            let names: Vec<(i32, &str)> = file_map
+                .iter()
+                .map(|f| (f.ts_id, f.path.as_str()))
+                .collect();
             assert_eq!(names[0].0, 1);
             assert!(names[0].1.ends_with("ep1.mkv"), "got {names:?}");
             assert_eq!(names[1].0, 2);
@@ -4036,7 +4545,10 @@ mod tests {
             let _ = wake_task.await.expect("wake join");
             let _ = rem_task.await.expect("remove join");
 
-            assert!(!engine.has_torrent(&hash), "iter {iter}: entry still in map");
+            assert!(
+                !engine.has_torrent(&hash),
+                "iter {iter}: entry still in map"
+            );
             let id20 = parse_id20(&hash).expect("id20");
             assert!(
                 sess.get(TorrentIdOrHash::Hash(id20)).is_none(),
@@ -4073,7 +4585,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("live_keep.mkv", &vec![0x7Au8; 64 * 1024]);
 
@@ -4089,7 +4602,10 @@ mod tests {
         updated.cache_size = 24 * 1024 * 1024;
         updated.reader_read_a_head = 80;
         updated.preload_cache = 10;
-        engine.reconfigure(&updated).await.expect("live reconfigure");
+        engine
+            .reconfigure(&updated)
+            .await
+            .expect("live reconfigure");
 
         assert_eq!(engine.session_generation(), gen0);
         let sess1 = engine.ensure_session().await.expect("sess1");
@@ -4128,7 +4644,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("hot_restart.mkv", &vec![0x55u8; 64 * 1024]);
 
@@ -4255,7 +4772,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("wake_race.mkv", &vec![0x3Cu8; 64 * 1024]);
         let id20 = parse_id20(&hash).expect("id20");
@@ -4283,10 +4801,7 @@ mod tests {
             let reconf_fut = tokio::spawn(async move { e_reconf.reconfigure(&next_sets).await });
 
             let _ = wake_fut.await.expect("wake join");
-            reconf_fut
-                .await
-                .expect("reconf join")
-                .expect("reconf ok");
+            reconf_fut.await.expect("reconf join").expect("reconf ok");
 
             // If ManagedEntry currently holds a handle, it MUST belong strictly to the active
             // new session and never to the stopped session.
@@ -4353,19 +4868,25 @@ mod tests {
         sets.use_disk = true;
         sets.torrents_save_path = save_root.to_string_lossy().into_owned();
         let sets_lock = Arc::new(RwLock::new(sets.clone()));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(Arc::clone(&cfg), db, sets_lock).expect("engine");
 
-        assert!(disk_torrent_dir(&sets, "../important").is_none());
-        assert!(disk_torrent_dir(&sets, "..\\important").is_none());
-        assert!(disk_torrent_dir(&sets, "/etc/passwd").is_none());
-        assert!(disk_torrent_dir(&sets, "0123456789abcdef").is_none());
+        assert!(disk_torrent_dir(&cfg, &sets, "../important").is_none());
+        assert!(disk_torrent_dir(&cfg, &sets, "..\\important").is_none());
+        assert!(disk_torrent_dir(&cfg, &sets, "/etc/passwd").is_none());
+        assert!(disk_torrent_dir(&cfg, &sets, "0123456789abcdef").is_none());
 
         let valid_hash = "0123456789abcdef0123456789abcdef01234567";
-        let expected = disk_torrent_dir(&sets, valid_hash).expect("valid hash dir");
+        let expected = disk_torrent_dir(&cfg, &sets, valid_hash).expect("valid hash dir");
         assert_eq!(expected, save_root.join(valid_hash));
 
         assert!(!engine.remove_torrent("../important").await.expect("ok"));
-        assert!(!engine.remove_torrent(&sibling_dir.to_string_lossy()).await.expect("ok"));
+        assert!(
+            !engine
+                .remove_torrent(&sibling_dir.to_string_lossy())
+                .await
+                .expect("ok")
+        );
         assert!(sibling_marker.exists(), "sibling dir must never be touched");
     }
 
@@ -4528,7 +5049,10 @@ mod tests {
         let stale_ts = unix_now() - 3600;
         {
             let entry_arc = engine.inner.torrents.get(&hash).expect("entry");
-            entry_arc.read().last_active.store(stale_ts, Ordering::Release);
+            entry_arc
+                .read()
+                .last_active
+                .store(stale_ts, Ordering::Release);
         }
 
         drop(guard);
@@ -4600,7 +5124,13 @@ mod tests {
 
         assert!(engine.drop_torrent(&hash).await.expect("drop mid wake"));
         assert!(
-            !engine.inner.torrents.get(&hash).expect("entry").read().waking,
+            !engine
+                .inner
+                .torrents
+                .get(&hash)
+                .expect("entry")
+                .read()
+                .waking,
             "drop_torrent must reset entry.waking = false"
         );
 
@@ -4668,7 +5198,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
 
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("hot_stream.mkv", &vec![0x11u8; 64 * 1024]);
@@ -4737,7 +5268,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
 
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("m1_cache.mkv", &vec![0x42u8; 64 * 1024]);
@@ -4946,12 +5478,7 @@ mod tests {
 
         let sess = engine.ensure_session().await.expect("sess");
         let entry_arc = engine.inner.torrents.get(&hash).expect("entry").clone();
-        let handle = entry_arc
-            .read()
-            .handle
-            .as_ref()
-            .expect("handle")
-            .clone();
+        let handle = entry_arc.read().handle.as_ref().expect("handle").clone();
         let cache = engine.get_ram_cache_for_hash(&hash).expect("cache");
 
         // 1) Newer wake in flight in the same session (waking == true): late orphan cleanup
@@ -5224,7 +5751,14 @@ mod tests {
         }
 
         let status = engine
-            .add_torrent(&format!("magnet:?xt=urn:btih:{hash}"), "", "", "", "", false)
+            .add_torrent(
+                &format!("magnet:?xt=urn:btih:{hash}"),
+                "",
+                "",
+                "",
+                "",
+                false,
+            )
             .await
             .expect("re-add magnet after cleanup wait");
         {
@@ -5301,7 +5835,14 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         engine
-            .add_torrent(&format!("magnet:?xt=urn:btih:{hash}"), "", "", "", "", false)
+            .add_torrent(
+                &format!("magnet:?xt=urn:btih:{hash}"),
+                "",
+                "",
+                "",
+                "",
+                false,
+            )
             .await
             .expect("add_torrent waits cleanly on Notify without spinning");
         let elapsed = started.elapsed();
@@ -5344,7 +5885,8 @@ mod tests {
         });
         let db = TorrDb::open(dir.path(), false).expect("db");
         let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
-        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, sets_lock.clone()).expect("engine");
         let (torrent_bytes, hash) =
             build_minimal_single_file_torrent("m2_upload_restart.mkv", &vec![0x7Au8; 64 * 1024]);
 
@@ -5367,10 +5909,7 @@ mod tests {
             let reconf_fut = tokio::spawn(async move { e_reconf.reconfigure(&next_sets).await });
 
             let _ = up_fut.await.expect("upload join");
-            reconf_fut
-                .await
-                .expect("reconf join")
-                .expect("reconf ok");
+            reconf_fut.await.expect("reconf join").expect("reconf ok");
 
             let current_sess = engine.ensure_session().await.expect("current_sess");
             assert!(!Arc::ptr_eq(&old_sess, &current_sess));
@@ -5396,5 +5935,587 @@ mod tests {
         }
 
         engine.stop().await;
+    }
+
+    #[test]
+    fn embedded_android_resolves_relative_save_path_under_data_dir() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: true,
+        };
+        let sets = BTSets {
+            use_disk: true,
+            torrents_save_path: "disk_cache".to_owned(),
+            ..BTSets::default()
+        };
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+
+        assert_eq!(
+            resolve_save_root(&cfg, &sets),
+            Some(dir.path().join("disk_cache"))
+        );
+        assert_eq!(
+            resolve_default_output_dir(&cfg, &sets),
+            dir.path().join("disk_cache")
+        );
+        assert_eq!(
+            disk_torrent_dir(&cfg, &sets, hash),
+            Some(dir.path().join("disk_cache").join(hash))
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_cancellation_and_drop_clear_waking_and_cancel_magnet_resolver() {
+        crate::init_crypto_provider();
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock).expect("engine");
+
+        let hash = "1111111111111111111111111111111111111111";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=CancelTest");
+        let _ = engine
+            .add_torrent(&magnet, "CancelTest", "", "", "", true)
+            .await
+            .expect("add magnet");
+
+        let tok = engine
+            .inner
+            .torrents
+            .get(hash)
+            .and_then(|e| e.read().activate_cancel.clone())
+            .expect("activate_cancel installed");
+        assert!(!tok.is_cancelled());
+
+        assert!(engine.drop_torrent(hash).await.expect("drop"));
+        assert!(
+            tok.is_cancelled(),
+            "drop_torrent must cancel magnet resolver"
+        );
+        assert!(!engine.inner.torrents.get(hash).unwrap().read().waking);
+
+        // Cancel wake_torrent mid-flight (simulate blocking cleanup/ensure_session via abort):
+        {
+            let entry_arc = engine.inner.torrents.get(hash).expect("entry").clone();
+            entry_arc.write().cleanup_pending = 1;
+            let e_w = engine.clone();
+            let wake_task = tokio::spawn(async move { e_w.wake_torrent(hash).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            wake_task.abort();
+            let _ = wake_task.await;
+            let mut e = entry_arc.write();
+            e.cleanup_pending = 0;
+            assert!(
+                !e.waking,
+                "aborted wake_torrent must never leave waking = true"
+            );
+        }
+
+        // Also test WakeClaimGuard Drop directly when armed during a cancelled wake.
+        {
+            let entry_arc = engine.inner.torrents.get(hash).expect("entry").clone();
+            let wake_gen = {
+                let mut e = entry_arc.write();
+                e.waking = true;
+                e.generation
+            };
+            let guard = WakeClaimGuard {
+                entry: Arc::clone(&entry_arc),
+                wake_gen,
+                armed: true,
+            };
+            drop(guard);
+            assert!(
+                !entry_arc.read().waking,
+                "WakeClaimGuard drop must clear waking = false"
+            );
+        }
+
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn add_torrent_rolls_back_waking_and_entry_on_db_save_failure() {
+        crate::init_crypto_provider();
+        let dir = tempdir().expect("tempdir");
+        // Open DB in read-only mode while AppConfig claims read_only=false to force upsert_torrent Err.
+        let rw_db = TorrDb::open(dir.path(), false).expect("rw db");
+        drop(rw_db);
+        let ro_db = TorrDb::open(dir.path(), true).expect("ro db");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let sets_lock = Arc::new(RwLock::new(BTSets::default()));
+        let engine = TorrEngine::new_isolated_for_tests(cfg, ro_db, sets_lock).expect("engine");
+
+        let hash = "2222222222222222222222222222222222222222";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=FailSave");
+        let err = engine
+            .add_torrent(&magnet, "FailSave", "", "", "", true)
+            .await
+            .expect_err("DB write failure must propagate");
+        assert!(err.to_string().contains("read-only"));
+        assert!(
+            !engine.has_torrent(hash),
+            "new entry must be rolled back when initial DB save fails"
+        );
+
+        // Existing non-saved entry attempting save_to_db=true must roll back waking & saved_in_db.
+        engine
+            .add_torrent(&magnet, "Existing", "", "", "", false)
+            .await
+            .expect("add unsaved");
+        assert!(engine.drop_torrent(hash).await.expect("drop"));
+        let err2 = engine
+            .add_torrent(&magnet, "Existing", "", "", "", true)
+            .await
+            .expect_err("existing entry save failure must propagate");
+        assert!(err2.to_string().contains("read-only"));
+        {
+            let entry_arc = engine.inner.torrents.get(hash).expect("entry");
+            let e = entry_arc.read();
+            assert!(!e.waking, "waking must be rolled back on save error");
+            assert!(!e.saved_in_db, "saved_in_db must stay false on save error");
+        }
+
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_force_hot_restart_completes_without_stranding_session() {
+        crate::init_crypto_provider();
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock).expect("engine");
+
+        let old_sess = engine.ensure_session().await.expect("initial sess");
+        {
+            let fut = engine.force_hot_restart();
+            tokio::pin!(fut);
+            // Poll once so the spawned restart task starts, then drop the caller future immediately.
+            let _ = tokio::time::timeout(Duration::from_millis(5), &mut fut).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(cur) = engine.inner.session.read().as_ref().cloned()
+                && !Arc::ptr_eq(&cur, &old_sess)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled caller future stranded engine without a replacement session"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_prevents_late_poster_resurrection_and_propagates_db_error() {
+        crate::init_crypto_provider();
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let sets_lock = Arc::new(RwLock::new(db.load_btsets().expect("sets")));
+        let engine = TorrEngine::new_isolated_for_tests(Arc::clone(&cfg), db.clone(), sets_lock)
+            .expect("engine");
+
+        let (torrent_bytes, hash) =
+            build_minimal_single_file_torrent("poster_race.mkv", &vec![0x77u8; 64 * 1024]);
+        engine
+            .add_torrent_bytes(torrent_bytes, "Poster Race", "", "", "", true)
+            .await
+            .expect("add");
+        let stale_entry_arc = engine.inner.torrents.get(&hash).expect("entry").clone();
+
+        assert!(engine.remove_torrent(&hash).await.expect("remove"));
+        assert!(db.get_torrent(&hash).expect("get").is_none());
+
+        // Simulate late poster task holding stale_entry_arc trying to persist under db_mutation_lock.
+        {
+            let _db_guard = engine.inner.db_mutation_lock.lock();
+            let still_current = engine
+                .inner
+                .torrents
+                .get(&hash)
+                .is_some_and(|cur| Arc::ptr_eq(cur.value(), &stale_entry_arc));
+            assert!(!still_current);
+            assert!(stale_entry_arc.read().removed);
+        }
+        assert!(
+            db.get_torrent(&hash)
+                .expect("get after late poster")
+                .is_none()
+        );
+        drop(db);
+        engine.stop().await;
+        drop(engine);
+
+        // Propagate DB delete error even when torrent is absent from in-memory map.
+        let ro_db = TorrDb::open(dir.path(), true).expect("ro db");
+        let ro_engine = TorrEngine::new_isolated_for_tests(
+            cfg,
+            ro_db,
+            Arc::new(RwLock::new(BTSets::default())),
+        )
+        .expect("ro engine");
+        let err = ro_engine
+            .remove_torrent(&hash)
+            .await
+            .expect_err("DB delete error must propagate");
+        assert!(err.to_string().contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn preload_head_tail_bounded_monotonic_supersede_and_cancel_on_play() {
+        crate::init_crypto_provider();
+        let piece_len = 64 * 1024usize;
+        // 24 MiB file (> small 10 MiB CacheSize) + 2 MiB second episode to detect cross-file leakage.
+        let ep1_len = 24 * 1024 * 1024usize;
+        let ep2_len = 2 * 1024 * 1024usize;
+        let mut ep1 = vec![0u8; ep1_len];
+        for (i, b) in ep1.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xFF) as u8;
+        }
+        let ep2 = vec![0xCDu8; ep2_len];
+
+        // Build 2-file torrent with 64 KiB pieces.
+        use sha1::{Digest, Sha1};
+        let mut concat = Vec::with_capacity(ep1_len + ep2_len);
+        concat.extend_from_slice(&ep1);
+        concat.extend_from_slice(&ep2);
+        let mut pieces_sha1 = Vec::new();
+        for chunk in concat.chunks(piece_len) {
+            pieces_sha1.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d5:filesl");
+        for (name, len) in [("ep1.mkv", ep1_len), ("ep2.mkv", ep2_len)] {
+            info.extend_from_slice(
+                format!("d6:lengthi{len}e4:pathl{}:{name}ee", name.len()).as_bytes(),
+            );
+        }
+        info.extend_from_slice(b"e");
+        info.extend_from_slice(b"4:name13:PreloadBundle");
+        info.extend_from_slice(format!("12:piece lengthi{piece_len}e").as_bytes());
+        info.extend_from_slice(format!("6:pieces{}:", pieces_sha1.len()).as_bytes());
+        info.extend_from_slice(&pieces_sha1);
+        info.extend_from_slice(b"e");
+        let info_hash_bytes: [u8; 20] = Sha1::digest(&info).into();
+        let hash = hex::encode(info_hash_bytes);
+        let mut raw_torrent = Vec::new();
+        raw_torrent.extend_from_slice(b"d4:info");
+        raw_torrent.extend_from_slice(&info);
+        raw_torrent.extend_from_slice(b"e");
+        let torrent_bytes = Bytes::from(raw_torrent);
+
+        // Minimal in-memory BEP-3 seeder so the test avoids librqbit's per-uploader
+        // MAX_PENDING_UPLOAD_REQUESTS (64) drop when max_request_window is 256.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind seeder");
+        let seeder_addr = listener.local_addr().expect("seeder addr");
+        let seeder_data = Arc::new(concat);
+        let num_pieces = seeder_data.len().div_ceil(piece_len);
+        let seeder_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = sock.set_nodelay(true);
+                let data = seeder_data.clone();
+                tokio::spawn(async move {
+                    let mut hs = [0u8; 68];
+                    if sock.read_exact(&mut hs).await.is_err() {
+                        return;
+                    }
+                    let mut reply_hs = [0u8; 68];
+                    reply_hs[0] = 19;
+                    reply_hs[1..20].copy_from_slice(b"BitTorrent protocol");
+                    reply_hs[28..48].copy_from_slice(&info_hash_bytes);
+                    reply_hs[48..68].copy_from_slice(b"-RS0001-000000000001");
+                    if sock.write_all(&reply_hs).await.is_err() {
+                        return;
+                    }
+                    let bf_len = num_pieces.div_ceil(8);
+                    let mut bf = vec![0xFFu8; bf_len];
+                    let rem = num_pieces % 8;
+                    if rem != 0 {
+                        bf[bf_len - 1] = 0xFFu8 << (8 - rem);
+                    }
+                    let mut initial = Vec::with_capacity(5 + bf_len + 5);
+                    initial.extend_from_slice(&((1 + bf_len) as u32).to_be_bytes());
+                    initial.push(5);
+                    initial.extend_from_slice(&bf);
+                    initial.extend_from_slice(&1u32.to_be_bytes());
+                    initial.push(1); // unchoke
+                    if sock.write_all(&initial).await.is_err() {
+                        return;
+                    }
+                    let mut len_buf = [0u8; 4];
+                    while sock.read_exact(&mut len_buf).await.is_ok() {
+                        let msg_len = u32::from_be_bytes(len_buf) as usize;
+                        if msg_len == 0 {
+                            continue;
+                        }
+                        if msg_len > 65_536 {
+                            break;
+                        }
+                        let mut payload = vec![0u8; msg_len];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if payload[0] == 6 && msg_len == 13 {
+                            let idx =
+                                u32::from_be_bytes(payload[1..5].try_into().unwrap()) as usize;
+                            let begin =
+                                u32::from_be_bytes(payload[5..9].try_into().unwrap()) as usize;
+                            let req_len =
+                                u32::from_be_bytes(payload[9..13].try_into().unwrap()) as usize;
+                            let offset = idx * piece_len + begin;
+                            if offset + req_len <= data.len() {
+                                let mut frame = Vec::with_capacity(13 + req_len);
+                                frame.extend_from_slice(&((9 + req_len) as u32).to_be_bytes());
+                                frame.push(7);
+                                frame.extend_from_slice(&payload[1..9]);
+                                frame.extend_from_slice(&data[offset..offset + req_len]);
+                                if sock.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().expect("client_dir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let mut sets = db.load_btsets().expect("sets");
+        sets.cache_size = 10 * 1024 * 1024; // 10 MiB small cache
+        sets.preload_cache = 80; // goal = 8 MiB -> tail_bytes = 2 MiB, head_goal = 6 MiB
+        db.save_btsets(&sets).expect("save btsets");
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, Arc::new(RwLock::new(sets)))
+            .expect("engine");
+
+        engine
+            .add_torrent_bytes_with_peers(torrent_bytes, "PreloadBundle", false, vec![seeder_addr])
+            .await
+            .expect("add client");
+
+        // Warm ep2 first so cache has 2 MiB from file 2.
+        let (mut ep2_stream, _) = engine.open_stream(&hash, 2).await.expect("ep2 stream");
+        let mut discard = vec![0u8; 64 * 1024];
+        let mut ep2_read = 0usize;
+        while ep2_read < ep2_len {
+            let n = ep2_stream.read(&mut discard).await.expect("read ep2");
+            if n == 0 {
+                break;
+            }
+            ep2_read += n;
+        }
+        drop(ep2_stream);
+        assert!(engine.get_status(&hash).unwrap().loaded_size >= ep2_len as i64);
+
+        // Start overlapping preload on ep1 and immediately supersede with ep1 again;
+        // verify neither leaks ep2 cache into preloaded_bytes nor cancels the newer generation.
+        engine.preload(&hash, 1);
+        engine.preload(&hash, 1);
+
+        let initial_st = engine.get_status(&hash).expect("initial preload status");
+        assert!(
+            initial_st.preloaded_bytes < initial_st.preload_size,
+            "ep2 cache must not make ep1 preload jump to 100%: {:?}",
+            initial_st
+        );
+
+        let goal = 8 * 1024 * 1024u64;
+        let tail_bytes = 2 * 1024 * 1024u64;
+        let head_goal = goal - tail_bytes;
+        let mut last_preloaded = 0i64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let done_st = loop {
+            let st = engine.get_status(&hash).expect("status");
+            assert!(
+                st.preloaded_bytes >= last_preloaded,
+                "preloaded_bytes regressed: {} < {}",
+                st.preloaded_bytes,
+                last_preloaded
+            );
+            last_preloaded = st.preloaded_bytes;
+            if st.preloaded_bytes == goal as i64 && st.stat == TorrentStat::TorrentWorking {
+                break st;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for head+tail preload: stat={:?} preloaded={}/{} loaded={}",
+                st.stat,
+                st.preloaded_bytes,
+                st.preload_size,
+                st.loaded_size
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let cache = engine.get_ram_cache_for_hash(&hash).expect("ram cache");
+        assert!(
+            cache.allocated_bytes() <= 10 * 1024 * 1024 + piece_len as u64,
+            "allocated_bytes {} exceeded cache + piece_len",
+            cache.allocated_bytes()
+        );
+        assert_eq!(
+            cache.cached_bytes_in_file_ranges(0, &[(0, head_goal)]),
+            head_goal,
+            "head [0..head_goal) must stay cached"
+        );
+        assert_eq!(
+            cache.cached_bytes_in_file_ranges(0, &[(ep1_len as u64 - tail_bytes, ep1_len as u64)]),
+            tail_bytes,
+            "tail [file_len - tail_bytes..file_len) must be cached"
+        );
+        assert_eq!(done_st.preload_size, goal as i64);
+
+        // Opening playback stream at byte 0 must cancel an active preload.
+        engine.preload(&hash, 1);
+        let (stream, _, _) = engine
+            .open_stream_range(&hash, 1, 0, None)
+            .await
+            .expect("open play at 0");
+        {
+            let entry_arc = engine.inner.torrents.get(&hash).expect("entry");
+            let e = entry_arc.read();
+            assert!(
+                e.preload_cancel.is_none() && e.preload_size == 0,
+                "opening play at byte 0 must cancel active preload"
+            );
+        }
+        drop(stream);
+
+        engine.stop().await;
+        seeder_task.abort();
     }
 }

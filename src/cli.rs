@@ -102,13 +102,11 @@ pub struct Args {
 impl Args {
     /// Returns the configured worker thread count, falling back to logical CPU count.
     pub fn effective_threads(&self) -> usize {
-        self.threads
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            })
+        self.threads.filter(|&n| n > 0).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
     }
 
     /// Resolves the data/config directory, defaulting to the current working directory.
@@ -133,7 +131,10 @@ impl Args {
             );
         }
         if !self.proxy_mode.eq_ignore_ascii_case("peers")
-            && (self.proxy_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && (self
+                .proxy_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
                 || !self.proxy_mode.eq_ignore_ascii_case("tracker"))
         {
             tracing::warn!(

@@ -146,28 +146,78 @@ fn strip_bracket_groups(s: &str) -> String {
 
 fn clean_single_title_segment(segment: &str) -> Option<String> {
     // Strip known video file extensions at end.
-    let segment = segment
-        .trim()
-        .trim_end_matches(['|', '-', '_'])
-        .trim();
+    let segment = segment.trim().trim_end_matches(['|', '-', '_']).trim();
     let lower_seg = segment.to_ascii_lowercase();
-    let segment = [".mkv", ".mp4", ".avi", ".mov", ".ts", ".m4v", ".webm", ".torrent"]
-        .iter()
-        .find_map(|ext| lower_seg.strip_suffix(ext).map(|_| &segment[..segment.len() - ext.len()]))
-        .unwrap_or(segment);
+    let segment = [
+        ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m4v", ".webm", ".torrent",
+    ]
+    .iter()
+    .find_map(|ext| {
+        lower_seg
+            .strip_suffix(ext)
+            .map(|_| &segment[..segment.len() - ext.len()])
+    })
+    .unwrap_or(segment);
 
     // Replace underscores and dots with spaces when separating release words.
     let spaced: String = segment
         .chars()
-        .map(|c| if c == '_' || c == '.' || c == '+' { ' ' } else { c })
+        .map(|c| {
+            if c == '_' || c == '.' || c == '+' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
 
     let stop_tokens = [
-        "1080p", "720p", "2160p", "4k", "480p", "uhd", "fhd", "hd", "hdr", "hdr10",
-        "dolby", "dv", "web-dl", "webdl", "web-dlrip", "webrip", "bdrip", "bdremux",
-        "bluray", "blu-ray", "remux", "hdrip", "dvdrip", "hdtv", "satrip", "ts",
-        "camrip", "h264", "h265", "x264", "x265", "hevc", "avc", "av1", "aac", "ac3",
-        "dts", "rus", "eng", "dub", "sub", "subs", "mvo", "dvo", "avo", "от",
+        "1080p",
+        "720p",
+        "2160p",
+        "4k",
+        "480p",
+        "uhd",
+        "fhd",
+        "hd",
+        "hdr",
+        "hdr10",
+        "dolby",
+        "dv",
+        "web-dl",
+        "webdl",
+        "web-dlrip",
+        "webrip",
+        "bdrip",
+        "bdremux",
+        "bluray",
+        "blu-ray",
+        "remux",
+        "hdrip",
+        "dvdrip",
+        "hdtv",
+        "satrip",
+        "ts",
+        "camrip",
+        "h264",
+        "h265",
+        "x264",
+        "x265",
+        "hevc",
+        "avc",
+        "av1",
+        "aac",
+        "ac3",
+        "dts",
+        "rus",
+        "eng",
+        "dub",
+        "sub",
+        "subs",
+        "mvo",
+        "dvo",
+        "avo",
+        "от",
     ];
 
     let mut kept = Vec::new();
@@ -204,10 +254,7 @@ fn clean_single_title_segment(segment: &str) -> Option<String> {
 
 fn is_season_tag(low: &str) -> bool {
     let b = low.as_bytes();
-    b.len() >= 3
-        && b[0] == b's'
-        && b[1].is_ascii_digit()
-        && b[2].is_ascii_digit()
+    b.len() >= 3 && b[0] == b's' && b[1].is_ascii_digit() && b[2].is_ascii_digit()
 }
 
 static POSTER_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
@@ -370,7 +417,10 @@ async fn search_imdb(client: &reqwest::Client, query: &str) -> Vec<PosterCandida
                 .and_then(|v| v.as_str())
                 .unwrap_or(query)
                 .to_owned();
-            let year = item.get("y").and_then(|v| v.as_i64()).map(|y| y.to_string());
+            let year = item
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .map(|y| y.to_string());
             Some(PosterCandidate {
                 poster: img.to_owned(),
                 title,

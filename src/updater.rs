@@ -355,7 +355,26 @@ impl UpdateManager {
         }
     }
 
-    pub async fn check_update(&self, force: bool) -> anyhow::Result<UpdateCheckResult> {
+    pub async fn check_update(&self, _force: bool) -> anyhow::Result<UpdateCheckResult> {
+        if self.embedded_android {
+            let current_version = env!("CARGO_PKG_VERSION").to_owned();
+            return Ok(UpdateCheckResult {
+                current_version: current_version.clone(),
+                latest_version: current_version,
+                update_available: false,
+                release_url: String::new(),
+                published_at: String::new(),
+                notes: String::new(),
+                asset_name: None,
+                asset_size: None,
+                has_checksums: false,
+                can_self_update: false,
+                self_update_reason: Some(EMBEDDED_ANDROID_UPDATE_REASON.to_owned()),
+                asset_download_url: None,
+                checksums_download_url: None,
+            });
+        }
+        let force = _force;
         if !force
             && let Some((fetched_at, cached)) = self.cache.lock().as_ref()
             && Instant::now().saturating_duration_since(*fetched_at) < RELEASE_CACHE_TTL
@@ -380,9 +399,8 @@ impl UpdateManager {
         let update_available = is_newer_version(&current_version, &latest_version);
 
         let target_asset = expected_asset_name();
-        let matched_asset = target_asset.and_then(|name| {
-            release.assets.iter().find(|a| a.name == name)
-        });
+        let matched_asset =
+            target_asset.and_then(|name| release.assets.iter().find(|a| a.name == name));
         let checksums_asset = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt");
 
         let (can_self_update, self_update_reason) = self
@@ -478,8 +496,9 @@ impl UpdateManager {
             .fetch_github_bytes(checksums_url, None, API_TIMEOUT, MAX_CHECKSUMS_BYTES)
             .await
             .map_err(UpdateApplyError::Internal)?;
-        let checksums_str = std::str::from_utf8(&checksums_bytes)
-            .map_err(|err| UpdateApplyError::Internal(anyhow::anyhow!("invalid UTF-8 in SHA256SUMS.txt: {err}")))?;
+        let checksums_str = std::str::from_utf8(&checksums_bytes).map_err(|err| {
+            UpdateApplyError::Internal(anyhow::anyhow!("invalid UTF-8 in SHA256SUMS.txt: {err}"))
+        })?;
         let expected_sha256 =
             parse_sha256sums(checksums_str, asset_name).map_err(UpdateApplyError::Internal)?;
 
@@ -706,10 +725,35 @@ fn swap_binary_in_place(exe_path: &Path, tmp_path: &Path) -> anyhow::Result<()> 
                 exe_path.display()
             )
         })?;
-        if let Err(err) = fs::rename(tmp_path, exe_path) {
-            let _ = fs::rename(&old_path, exe_path);
+        if let Err(install_err) = fs::rename(tmp_path, exe_path) {
+            let mut rollback_err = None;
+            for attempt in 0..5 {
+                match fs::rename(&old_path, exe_path) {
+                    Ok(()) => {
+                        rollback_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        let transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+                        rollback_err = Some(err);
+                        if !transient || attempt == 4 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            if let Some(rb_err) = rollback_err {
+                bail!(
+                    "failed to install new executable {}: {install_err}; rollback from {} also failed: {rb_err} (backup retained at {})",
+                    exe_path.display(),
+                    old_path.display(),
+                    old_path.display()
+                );
+            }
             bail!(
-                "failed to install new executable {}: {err}",
+                "failed to install new executable {}: {install_err}",
                 exe_path.display()
             );
         }
@@ -764,8 +808,7 @@ mod tests {
             "# comment\n{digest}  torrserver-rs-linux-amd64\n{}  other-file\n",
             "b".repeat(64)
         );
-        let parsed =
-            parse_sha256sums(&sums, "torrserver-rs-linux-amd64").expect("valid checksum");
+        let parsed = parse_sha256sums(&sums, "torrserver-rs-linux-amd64").expect("valid checksum");
         assert_eq!(parsed, [0xaa; 32]);
 
         assert!(parse_sha256sums(&sums, "missing-asset").is_err());
@@ -780,16 +823,22 @@ mod tests {
     #[test]
     fn validate_github_https_url_allows_github_hosts_and_blocks_others() {
         assert!(
-            validate_github_https_url("https://api.github.com/repos/Fartmaster14/torrserver-rs/releases/latest")
-                .is_ok()
+            validate_github_https_url(
+                "https://api.github.com/repos/Fartmaster14/torrserver-rs/releases/latest"
+            )
+            .is_ok()
         );
         assert!(
-            validate_github_https_url("https://github.com/Fartmaster14/torrserver-rs/releases/download/v0.2.0/a")
-                .is_ok()
+            validate_github_https_url(
+                "https://github.com/Fartmaster14/torrserver-rs/releases/download/v0.2.0/a"
+            )
+            .is_ok()
         );
         assert!(
-            validate_github_https_url("https://objects.githubusercontent.com/github-production-release-asset/123")
-                .is_ok()
+            validate_github_https_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/123"
+            )
+            .is_ok()
         );
 
         assert!(validate_github_https_url("http://github.com/Fartmaster14/torrserver-rs").is_err());
@@ -829,5 +878,22 @@ mod tests {
             }
             other => panic!("expected BadRequest for embedded Android update, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_android_check_update_short_circuits_offline() {
+        let mgr = UpdateManager::new(None, false, true);
+        let res = mgr
+            .check_update(true)
+            .await
+            .expect("offline embedded check");
+        assert_eq!(res.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(res.latest_version, env!("CARGO_PKG_VERSION"));
+        assert!(!res.update_available);
+        assert!(!res.can_self_update);
+        assert_eq!(
+            res.self_update_reason.as_deref(),
+            Some(EMBEDDED_ANDROID_UPDATE_REASON)
+        );
     }
 }

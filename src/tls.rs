@@ -3,7 +3,10 @@ use std::{
     io::BufReader,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -63,6 +66,8 @@ struct TlsManagerInner {
     bind_ips: RwLock<Vec<String>>,
     http_port: RwLock<u16>,
     ssl_only: RwLock<bool>,
+    shutting_down: AtomicBool,
+    active_stop_tx: RwLock<Option<watch::Sender<bool>>>,
     router: RwLock<Option<Router>>,
     app_shutdown_rx: RwLock<Option<watch::Receiver<crate::state::ShutdownAction>>>,
     running: Mutex<Option<RunningTls>>,
@@ -88,6 +93,8 @@ impl TlsServerManager {
                 bind_ips: RwLock::new(bind_ips),
                 http_port: RwLock::new(http_port),
                 ssl_only: RwLock::new(ssl_only),
+                shutting_down: AtomicBool::new(false),
+                active_stop_tx: RwLock::new(None),
                 router: RwLock::new(None),
                 app_shutdown_rx: RwLock::new(None),
                 running: Mutex::new(None),
@@ -121,6 +128,9 @@ impl TlsServerManager {
         shutdown_rx: watch::Receiver<crate::state::ShutdownAction>,
         initial_sets: &BTSets,
     ) -> anyhow::Result<()> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("TLS server is shutting down");
+        }
         *self.inner.bind_ips.write() = bind_ips;
         *self.inner.http_port.write() = http_port;
         *self.inner.router.write() = Some(router);
@@ -128,8 +138,10 @@ impl TlsServerManager {
         self.apply_settings(initial_sets).await
     }
 
-    /// Validates TLS settings (`port != http_port`, non-empty cert/key, valid matching PEM files) without stopping live TLS.
-    pub fn validate_settings(&self, sets: &BTSets) -> anyhow::Result<Option<Arc<rustls::ServerConfig>>> {
+    fn validate_settings_paths(
+        &self,
+        sets: &BTSets,
+    ) -> anyhow::Result<Option<(u16, std::path::PathBuf, std::path::PathBuf)>> {
         let ssl_only = *self.inner.ssl_only.read();
         if sets.ssl_port <= 0 {
             if ssl_only {
@@ -154,28 +166,58 @@ impl TlsServerManager {
         if cert.is_empty() || key.is_empty() {
             anyhow::bail!("SslCert and SslKey are required when SslPort > 0");
         }
-        let cfg = load_rustls_server_config(Path::new(cert), Path::new(key))?;
+        Ok(Some((
+            port,
+            std::path::PathBuf::from(cert),
+            std::path::PathBuf::from(key),
+        )))
+    }
+
+    /// Validates TLS settings (`port != http_port`, non-empty cert/key, valid matching PEM files) without stopping live TLS.
+    pub fn validate_settings(
+        &self,
+        sets: &BTSets,
+    ) -> anyhow::Result<Option<Arc<rustls::ServerConfig>>> {
+        let Some((_, cert_path, key_path)) = self.validate_settings_paths(sets)? else {
+            return Ok(None);
+        };
+        let cfg = load_rustls_server_config(&cert_path, &key_path)?;
+        Ok(Some(cfg))
+    }
+
+    /// Non-blocking variant of [`Self::validate_settings`] that reads PEM files via `spawn_blocking`.
+    pub async fn validate_settings_async(
+        &self,
+        sets: &BTSets,
+    ) -> anyhow::Result<Option<Arc<rustls::ServerConfig>>> {
+        let Some((_, cert_path, key_path)) = self.validate_settings_paths(sets)? else {
+            return Ok(None);
+        };
+        let cfg =
+            tokio::task::spawn_blocking(move || load_rustls_server_config(&cert_path, &key_path))
+                .await
+                .context("TLS certificate loading task panicked")??;
         Ok(Some(cfg))
     }
 
     /// Validates and applies updated `BTSets` TLS parameters, hot-restarting or reloading only the TLS listener.
     pub async fn apply_settings(&self, sets: &BTSets) -> anyhow::Result<()> {
-        let mut guard = self.inner.running.lock().await;
-
-        if sets.ssl_port <= 0 {
-            if *self.inner.ssl_only.read() {
-                let msg = "cannot disable TLS (SslPort = 0) while --ssl-only is enabled".to_owned();
-                self.record_error(guard.as_ref(), msg.clone());
-                anyhow::bail!(msg);
-            }
-            if let Some(prev) = guard.take() {
-                stop_running_tls(prev).await;
-            }
-            *self.inner.status.write() = TlsRuntimeStatus::default();
-            return Ok(());
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("TLS server is shutting down");
         }
 
-        let server_cfg = match self.validate_settings(sets) {
+        // Load and validate PEM files outside `inner.running` so stalled storage cannot block shutdown drain.
+        let validated = self.validate_settings_async(sets).await;
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("TLS server is shutting down");
+        }
+
+        let mut guard = self.inner.running.lock().await;
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            anyhow::bail!("TLS server is shutting down");
+        }
+
+        let server_cfg = match validated {
             Ok(Some(cfg)) => cfg,
             Ok(None) => {
                 if let Some(prev) = guard.take() {
@@ -205,7 +247,10 @@ impl TlsServerManager {
 
         if let Some(ref mut running) = *guard
             && (running.config.port == next_cfg.port
-                || running.bound_addrs.iter().any(|a| a.port() == next_cfg.port))
+                || running
+                    .bound_addrs
+                    .iter()
+                    .any(|a| a.port() == next_cfg.port))
         {
             *running.acceptor_cfg.write() = server_cfg;
             running.config = next_cfg;
@@ -282,9 +327,9 @@ impl TlsServerManager {
         for addr in addrs {
             match TcpListener::bind(addr).await {
                 Ok(l) => {
-                    let local = l.local_addr().with_context(|| {
-                        format!("failed to read local TLS address for {addr}")
-                    })?;
+                    let local = l
+                        .local_addr()
+                        .with_context(|| format!("failed to read local TLS address for {addr}"))?;
                     bound_addrs.push(local);
                     listeners.push(l);
                 }
@@ -302,6 +347,7 @@ impl TlsServerManager {
         }
 
         let (stop_tx, stop_rx) = watch::channel(false);
+        *self.inner.active_stop_tx.write() = Some(stop_tx.clone());
         let app_shutdown = self.inner.app_shutdown_rx.read().clone();
         let acceptor_cfg = Arc::new(RwLock::new(server_cfg));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
@@ -353,7 +399,11 @@ impl TlsServerManager {
         if let Some(r) = running {
             st.enabled = true;
             st.active = true;
-            st.port = r.bound_addrs.first().map(|a| a.port()).unwrap_or(r.config.port);
+            st.port = r
+                .bound_addrs
+                .first()
+                .map(|a| a.port())
+                .unwrap_or(r.config.port);
         } else {
             st.enabled = false;
             st.active = false;
@@ -363,6 +413,26 @@ impl TlsServerManager {
     }
 
     pub async fn shutdown(&self) {
+        struct ShutdownResetGuard<'a>(&'a TlsManagerInner);
+        impl Drop for ShutdownResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.shutting_down.store(true, Ordering::Release);
+                *self.0.router.write() = None;
+                *self.0.app_shutdown_rx.write() = None;
+            }
+        }
+
+        // Synchronously break Router <-> AppState Arc cycles before any `.await` so drain
+        // cancellation cannot leak the router or keep redb/sockets alive across restarts.
+        self.inner.shutting_down.store(true, Ordering::Release);
+        if let Some(stop_tx) = self.inner.active_stop_tx.write().take() {
+            let _ = stop_tx.send(true);
+        }
+        *self.inner.router.write() = None;
+        *self.inner.app_shutdown_rx.write() = None;
+        self.inner.status.write().active = false;
+        let _reset_guard = ShutdownResetGuard(&self.inner);
+
         let prev = {
             let mut guard = self.inner.running.lock().await;
             guard.take()
@@ -370,10 +440,6 @@ impl TlsServerManager {
         if let Some(running) = prev {
             stop_running_tls(running).await;
         }
-        *self.inner.router.write() = None;
-        *self.inner.app_shutdown_rx.write() = None;
-        let mut st = self.inner.status.write();
-        st.active = false;
     }
 }
 
@@ -381,7 +447,10 @@ async fn stop_running_tls(running: RunningTls) {
     let _ = running.stop_tx.send(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     for mut handle in running.handles {
-        if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+        if tokio::time::timeout_at(deadline, &mut handle)
+            .await
+            .is_err()
+        {
             handle.abort();
         }
     }
@@ -506,7 +575,10 @@ pub fn load_rustls_server_config(
     key_path: &Path,
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let cert_file = File::open(cert_path).map_err(|err| {
-        anyhow::anyhow!("failed to open TLS certificate {}: {err}", cert_path.display())
+        anyhow::anyhow!(
+            "failed to open TLS certificate {}: {err}",
+            cert_path.display()
+        )
     })?;
     let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
@@ -525,24 +597,30 @@ pub fn load_rustls_server_config(
     }
 
     let key_file = File::open(key_path).map_err(|err| {
-        anyhow::anyhow!("failed to open TLS private key {}: {err}", key_path.display())
+        anyhow::anyhow!(
+            "failed to open TLS private key {}: {err}",
+            key_path.display()
+        )
     })?;
     let mut key_reader = BufReader::new(key_file);
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
         .map_err(|_| {
-            anyhow::anyhow!("invalid TLS private key PEM format in {}", key_path.display())
+            anyhow::anyhow!(
+                "invalid TLS private key PEM format in {}",
+                key_path.display()
+            )
         })?
         .ok_or_else(|| {
-            anyhow::anyhow!("TLS private key PEM {} contains no private key", key_path.display())
+            anyhow::anyhow!(
+                "TLS private key PEM {} contains no private key",
+                key_path.display()
+            )
         })?;
 
     let provider = Arc::new(rustls_rustcrypto::provider());
-    let certified_key = rustls::sign::CertifiedKey::from_der(
-        certs.clone(),
-        key.clone_key(),
-        provider.as_ref(),
-    )
-    .map_err(|err| anyhow::anyhow!("invalid TLS certificate/private key pair: {err}"))?;
+    let certified_key =
+        rustls::sign::CertifiedKey::from_der(certs.clone(), key.clone_key(), provider.as_ref())
+            .map_err(|err| anyhow::anyhow!("invalid TLS certificate/private key pair: {err}"))?;
     verify_cert_key_match(&certified_key, &certs[0], provider.as_ref())?;
 
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -574,10 +652,9 @@ fn verify_cert_key_match(
                 .iter()
                 .map(|(s, _)| *s)
                 .collect();
-            let signer = certified_key
-                .key
-                .choose_scheme(&schemes)
-                .ok_or_else(|| anyhow::anyhow!("TLS private key offers no supported signature scheme"))?;
+            let signer = certified_key.key.choose_scheme(&schemes).ok_or_else(|| {
+                anyhow::anyhow!("TLS private key offers no supported signature scheme")
+            })?;
             let scheme = signer.scheme();
             let sig = signer
                 .sign(PROBE_MSG)
@@ -720,5 +797,87 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         assert!(mgr.inner.router.read().is_none());
         assert!(mgr.inner.app_shutdown_rx.read().is_none());
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_breaks_router_cycle_and_rejects_apply_settings() {
+        crate::init_crypto_provider();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        const CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUMnIKMvc0L4m6cpGA9oUjvEaZedswCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjA4MTQyNloYDzIwNzYxMTIz
+MDgxNDI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQQo4v9kIrxMc2qXV3ZcaaEvFwL1JQaC7tnNTrvOQyV9GfcCw+L0+3v
+UNuTScrHcPLxXctwtXHnPOKk8w3+x5suo28wbTAdBgNVHQ4EFgQUSn2q1MY7WEP5
+dTK9AHgIcXhL3iAwHwYDVR0jBBgwFoAUSn2q1MY7WEP5dTK9AHgIcXhL3iAwDwYD
+VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI
+zj0EAwIDSAAwRQIgJD0E+BQqkGtVtyXah2au9JR8NPw0dYcdEq5NR0ydDLMCIQCw
+GZxrkV5QecMCPn2raeoZPCxMqi5sUUwAor3YNsnn8A==
+-----END CERTIFICATE-----
+";
+        const KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTXQ0Fi8oI8qimXwx
+YsNdbItdWXu8gB6ofob8zV2mlOyhRANCAAQQo4v9kIrxMc2qXV3ZcaaEvFwL1JQa
+C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
+-----END PRIVATE KEY-----
+";
+        std::fs::write(&cert_path, CERT_PEM).expect("write cert");
+        std::fs::write(&key_path, KEY_PEM).expect("write key");
+
+        let db = crate::db::TorrDb::open(dir.path(), false).expect("open db");
+        let db_sentinel = Arc::new(db);
+        let captured_db = Arc::clone(&db_sentinel);
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let _hold = Arc::clone(&captured_db);
+                async { "ok" }
+            }),
+        );
+        let (_tx, rx) = watch::channel(crate::state::ShutdownAction::None);
+        let mgr = TlsServerManager::default();
+        let _port = mgr
+            .start_for_tests(router, rx, 0, &cert_path, &key_path)
+            .await
+            .expect("start_for_tests");
+
+        // Hold `running` lock so `shutdown()` suspends at `running.lock().await` and gets cancelled.
+        let lock_guard = mgr.inner.running.lock().await;
+        let cancel_res = tokio::time::timeout(Duration::from_millis(5), mgr.shutdown()).await;
+        assert!(
+            cancel_res.is_err(),
+            "shutdown should time out while lock is held"
+        );
+        drop(lock_guard);
+        for _ in 0..20 {
+            if Arc::strong_count(&db_sentinel) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(mgr.inner.router.read().is_none());
+        assert!(mgr.inner.app_shutdown_rx.read().is_none());
+        assert_eq!(Arc::strong_count(&db_sentinel), 1);
+        drop(db_sentinel);
+
+        // Reopening config.redb on the same data_dir must succeed immediately without lock held.
+        let reopened = crate::db::TorrDb::open(dir.path(), false).expect("reopen redb");
+        drop(reopened);
+
+        // New apply_settings / reload calls must be rejected after shutdown started.
+        let sets = BTSets {
+            ssl_port: 8443,
+            ssl_cert: cert_path.to_string_lossy().into_owned(),
+            ssl_key: key_path.to_string_lossy().into_owned(),
+            ..BTSets::default()
+        };
+        assert!(mgr.apply_settings(&sets).await.is_err());
+
+        mgr.shutdown().await;
     }
 }

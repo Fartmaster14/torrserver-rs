@@ -64,14 +64,17 @@ export function TorrentCard({
   const meta = parseTitleMeta(displayTitle);
   const firstMedia = (torrent.file_stats ?? []).find((f) => isPlayableFile(f.path));
 
-  const preloadGoal = torrent.preload_size && torrent.preload_size > 0
-    ? torrent.preload_size
-    : torrent.torrent_size && torrent.torrent_size > 0
-      ? Math.min(torrent.torrent_size, 64 * 1024 * 1024)
-      : 64 * 1024 * 1024;
+  const isPreloading = (torrent.preload_size ?? 0) > 0;
+  const fallbackCapacity = torrent.torrent_size && torrent.torrent_size > 0
+    ? Math.min(torrent.torrent_size, 64 * 1024 * 1024)
+    : 64 * 1024 * 1024;
+  const preloadGoal = isPreloading ? torrent.preload_size! : fallbackCapacity;
   const filled = torrent.loaded_size ?? 0;
+  const progressNumerator = isPreloading ? (torrent.preloaded_bytes ?? 0) : filled;
   const progressPct =
-    filled > 0 && preloadGoal > 0 ? Math.min(100, Math.round((filled / preloadGoal) * 100)) : 0;
+    progressNumerator > 0 && preloadGoal > 0
+      ? Math.min(100, Math.round((progressNumerator / preloadGoal) * 100))
+      : 0;
 
   const handleCopyQuick = () => {
     if (firstMedia) {

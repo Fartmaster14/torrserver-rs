@@ -204,11 +204,7 @@ pub async fn handle_playlist(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
 
-    let timeout_secs = state
-        .settings
-        .read()
-        .torrent_disconnect_timeout
-        .max(5) as u64;
+    let timeout_secs = state.settings.read().torrent_disconnect_timeout.max(5) as u64;
     let status = state
         .engine
         .wait_for_info(&hash, Duration::from_secs(timeout_secs))
@@ -288,7 +284,11 @@ pub async fn handle_playlist_all(
                 let safe_poster = sanitize_m3u_attr(&t.poster);
                 m3u.push_str(&format!(" tvg-logo=\"{safe_poster}\""));
             }
-            let display = sanitize_m3u_attr(if t.title.is_empty() { &t.hash } else { &t.title });
+            let display = sanitize_m3u_attr(if t.title.is_empty() {
+                &t.hash
+            } else {
+                &t.title
+            });
             m3u.push_str(&format!(" type=\"playlist\",{display}\n"));
             m3u.push_str(&format!(
                 "{base_url}/stream/{}.m3u?link={}&m3u&fn=file.m3u\n",
@@ -350,11 +350,7 @@ pub async fn handle_download_speedtest(
         Some(r) => (StatusCode::PARTIAL_CONTENT, r.start, r.end),
         None => (StatusCode::OK, 0, total_len.saturating_sub(1)),
     };
-    let content_len = if total_len == 0 {
-        0
-    } else {
-        end - start + 1
-    };
+    let content_len = if total_len == 0 { 0 } else { end - start + 1 };
 
     let mut out_headers = HeaderMap::new();
     out_headers.insert(
@@ -398,8 +394,7 @@ pub async fn handle_magnets(State(state): State<AppState>) -> Html<String> {
     for rec in recs {
         let mut mag = format!("magnet:?xt=urn:btih:{}", rec.hash);
         if !rec.title.is_empty() {
-            let dn: String =
-                url::form_urlencoded::byte_serialize(rec.title.as_bytes()).collect();
+            let dn: String = url::form_urlencoded::byte_serialize(rec.title.as_bytes()).collect();
             mag.push_str("&dn=");
             mag.push_str(&dn);
         }
@@ -410,7 +405,9 @@ pub async fn handle_magnets(State(state): State<AppState>) -> Html<String> {
         }
         let escaped_href = escape_html(&mag);
         let escaped_text = escape_html(&format!("magnet:?xt=urn:btih:{}", rec.hash));
-        html.push_str(&format!("<p><a href='{escaped_href}'>{escaped_text}</a></p>"));
+        html.push_str(&format!(
+            "<p><a href='{escaped_href}'>{escaped_text}</a></p>"
+        ));
     }
     html.push_str("</div>");
     Html(html)
@@ -438,7 +435,9 @@ pub async fn handle_subs(
     let stem = file_stem(&video_file.path);
     let sub_tracks: Vec<_> = files
         .iter()
-        .filter(|f| f.ts_id != id && is_subtitle_ext(&f.path) && contains_whole_name(&f.path, &stem))
+        .filter(|f| {
+            f.ts_id != id && is_subtitle_ext(&f.path) && contains_whole_name(&f.path, &stem)
+        })
         .collect();
 
     if let Some(track_idx) = query.track {
@@ -458,7 +457,9 @@ pub async fn handle_subs(
             return Err(AppError::internal("invalid subtitle length"));
         }
         if mapped.length > MAX_SUBTITLE_BYTES as i64 {
-            return Err(AppError::payload_too_large("subtitle file exceeds 16 MiB limit"));
+            return Err(AppError::payload_too_large(
+                "subtitle file exceeds 16 MiB limit",
+            ));
         }
         let cap = usize::try_from(mapped.length)
             .unwrap_or(0)
@@ -470,7 +471,9 @@ pub async fn handle_subs(
             .await
             .map_err(|err| AppError::internal(format!("failed reading subtitle stream: {err}")))?;
         if raw.len() > MAX_SUBTITLE_BYTES {
-            return Err(AppError::payload_too_large("subtitle file exceeds 16 MiB limit"));
+            return Err(AppError::payload_too_large(
+                "subtitle file exceeds 16 MiB limit",
+            ));
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let want_original = query.format.as_deref() == Some("original");
@@ -753,7 +756,12 @@ mod tests {
             header::IF_NONE_MATCH,
             HeaderValue::from_str(&format!("\"other\", W/{etag}")).expect("hdr"),
         );
-        let weak_not_mod = send_m3u(&weak_and_list, "MyMovie", "deadbeef", "#EXTM3U\n".to_owned());
+        let weak_not_mod = send_m3u(
+            &weak_and_list,
+            "MyMovie",
+            "deadbeef",
+            "#EXTM3U\n".to_owned(),
+        );
         assert_eq!(weak_not_mod.status(), StatusCode::NOT_MODIFIED);
 
         let default_name = send_m3u(&HeaderMap::new(), "", "", "#EXTM3U\n".to_owned());
@@ -813,10 +821,7 @@ mod tests {
         let ids: Vec<i32> = namesakes.iter().map(|f| f.id).collect();
         assert_eq!(ids, vec![3, 4]);
 
-        assert_eq!(
-            escape_html("a&b<c>'d\"e"),
-            "a&amp;b&lt;c&gt;&#39;d&quot;e"
-        );
+        assert_eq!(escape_html("a&b<c>'d\"e"), "a&amp;b&lt;c&gt;&#39;d&quot;e");
 
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -828,10 +833,22 @@ mod tests {
         // Loopback peer trusts X-Forwarded-*; non-loopback or unknown peer ignores X-Forwarded-*.
         let loopback = Some("127.0.0.1".parse().unwrap());
         let remote = Some("198.51.100.10".parse().unwrap());
-        assert_eq!(media_base_url(&h, loopback, false, 8090), "https://proxy.example.com");
-        assert_eq!(media_base_url(&h, remote, false, 8090), "http://ts.example.com");
-        assert_eq!(media_base_url(&h, None, false, 8090), "http://ts.example.com");
-        assert_eq!(media_base_url(&h, remote, true, 8090), "https://ts.example.com");
+        assert_eq!(
+            media_base_url(&h, loopback, false, 8090),
+            "https://proxy.example.com"
+        );
+        assert_eq!(
+            media_base_url(&h, remote, false, 8090),
+            "http://ts.example.com"
+        );
+        assert_eq!(
+            media_base_url(&h, None, false, 8090),
+            "http://ts.example.com"
+        );
+        assert_eq!(
+            media_base_url(&h, remote, true, 8090),
+            "https://ts.example.com"
+        );
         assert_eq!(
             media_base_url(&HeaderMap::new(), loopback, false, 8090),
             "http://127.0.0.1:8090"
@@ -849,13 +866,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(zero.status, StatusCode::BAD_REQUEST);
 
-        let huge = handle_download_speedtest(
-            Method::GET,
-            HeaderMap::new(),
-            Path("4097".to_owned()),
-        )
-        .await
-        .unwrap_err();
+        let huge =
+            handle_download_speedtest(Method::GET, HeaderMap::new(), Path("4097".to_owned()))
+                .await
+                .unwrap_err();
         assert_eq!(huge.status, StatusCode::BAD_REQUEST);
 
         let ok = handle_download_speedtest(Method::HEAD, HeaderMap::new(), Path("1".to_owned()))

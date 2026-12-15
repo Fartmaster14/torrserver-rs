@@ -98,7 +98,6 @@ pub async fn handle_torrents(
                 return Err(AppError::forbidden("read-only DB mode"));
             }
             state.engine.remove_torrent(&req.hash).await?;
-            state.remove_torrent_viewed_cached(&req.hash);
             Ok(StatusCode::OK.into_response())
         }
         "list" => {
@@ -117,7 +116,6 @@ pub async fn handle_torrents(
                 return Err(AppError::forbidden("read-only DB mode"));
             }
             state.engine.wipe_all().await?;
-            state.clear_viewed_cache();
             Ok(StatusCode::OK.into_response())
         }
         "" => Err(AppError::bad_request("action is empty")),
@@ -146,10 +144,9 @@ pub async fn handle_upload(
         let has_filename = field.file_name().is_some();
 
         if has_filename || name == "file" {
-            let file_bytes = field
-                .bytes()
-                .await
-                .map_err(|err| AppError::bad_request(format!("failed reading uploaded file: {err}")))?;
+            let file_bytes = field.bytes().await.map_err(|err| {
+                AppError::bad_request(format!("failed reading uploaded file: {err}"))
+            })?;
             if !file_bytes.is_empty() {
                 uploaded_files.push(file_bytes);
             }
@@ -201,7 +198,10 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::TcpListener;
 
-    use crate::{api::build_router, state::{AppConfig, AppState}};
+    use crate::{
+        api::build_router,
+        state::{AppConfig, AppState},
+    };
 
     fn build_multipart_body(
         boundary: &str,
@@ -404,6 +404,24 @@ mod tests {
         assert!(all_m3u.contains("Custom Title"));
         assert!(!all_m3u.contains(&h1));
 
+        // Viewed entries survive `rem` and `wipe` (explicit deletion is via `/viewed rem`).
+        client
+            .post(format!("{base}/viewed"))
+            .json(&json!({ "action": "set", "hash": h2, "file_index": 1, "timecode": 12.5 }))
+            .send()
+            .await
+            .expect("set viewed");
+        client
+            .post(format!("{base}/torrents"))
+            .json(&json!({ "action": "rem", "hash": h2 }))
+            .send()
+            .await
+            .expect("rem h2");
+        assert!(
+            state.is_file_viewed(&h2, 1),
+            "rem must preserve viewed_cache"
+        );
+
         // Wipe all
         client
             .post(format!("{base}/torrents"))
@@ -411,6 +429,10 @@ mod tests {
             .send()
             .await
             .expect("wipe");
+        assert!(
+            state.is_file_viewed(&h2, 1),
+            "wipe must preserve viewed_cache"
+        );
         let after_wipe: Value = client
             .post(format!("{base}/torrents"))
             .json(&json!({ "action": "list" }))
@@ -425,4 +447,3 @@ mod tests {
         state.engine.stop().await;
     }
 }
-

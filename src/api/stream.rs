@@ -1,4 +1,8 @@
-use std::{pin::Pin, task::{Context, Poll}, time::Duration};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -32,6 +36,9 @@ pub enum RangeParseError {
 }
 
 /// Parses an RFC 9110 `Range: bytes=...` header against a known `total_len`.
+///
+/// Multi-range requests with more than one satisfiable range fall back to `Ok(None)` (`200 OK`)
+/// since `multipart/byteranges` is not served; if no member range is satisfiable, returns `416`.
 pub fn parse_byte_range(
     header_value: Option<&str>,
     total_len: u64,
@@ -49,55 +56,89 @@ pub fn parse_byte_range(
     if total_len == 0 {
         return Err(RangeParseError::NotSatisfiable);
     }
-    // Single range (take first if multi-range list is sent)
-    let first = spec.split(',').next().unwrap_or_default().trim();
-    let Some((start_str, end_str)) = first.split_once('-') else {
-        return Err(RangeParseError::NotSatisfiable);
-    };
 
-    if start_str.is_empty() {
-        // Suffix range: bytes=-<suffix>
-        let suffix: u64 = end_str
-            .trim()
-            .parse()
-            .map_err(|_| RangeParseError::NotSatisfiable)?;
-        if suffix == 0 {
+    let mut satisfiable: Vec<ByteRange> = Vec::new();
+    let mut member_count = 0usize;
+    for raw_part in spec.split(',') {
+        let part = raw_part.trim();
+        let Some((start_str, end_str)) = part.split_once('-') else {
+            return Err(RangeParseError::NotSatisfiable);
+        };
+        let start_t = start_str.trim();
+        let end_t = end_str.trim();
+        if start_t.is_empty() && end_t.is_empty() {
             return Err(RangeParseError::NotSatisfiable);
         }
-        let start = total_len.saturating_sub(suffix);
-        return Ok(Some(ByteRange {
+        member_count += 1;
+
+        if start_t.is_empty() {
+            let Ok(suffix) = end_t.parse::<u64>() else {
+                return Err(RangeParseError::NotSatisfiable);
+            };
+            if suffix == 0 {
+                continue;
+            }
+            let start = total_len.saturating_sub(suffix);
+            satisfiable.push(ByteRange {
+                start,
+                end: total_len - 1,
+                open_ended: false,
+            });
+            continue;
+        }
+
+        let Ok(start) = start_t.parse::<u64>() else {
+            return Err(RangeParseError::NotSatisfiable);
+        };
+        let (end, open_ended) = if end_t.is_empty() {
+            (total_len - 1, true)
+        } else {
+            let Ok(parsed_end) = end_t.parse::<u64>() else {
+                return Err(RangeParseError::NotSatisfiable);
+            };
+            if parsed_end < start {
+                continue;
+            }
+            (parsed_end.min(total_len - 1), false)
+        };
+        if start >= total_len {
+            continue;
+        }
+        satisfiable.push(ByteRange {
             start,
-            end: total_len - 1,
-            open_ended: false,
-        }));
+            end,
+            open_ended,
+        });
     }
 
-    let start: u64 = start_str
-        .trim()
-        .parse()
-        .map_err(|_| RangeParseError::NotSatisfiable)?;
-    if start >= total_len {
+    if member_count == 0 || satisfiable.is_empty() {
         return Err(RangeParseError::NotSatisfiable);
     }
+    if satisfiable.len() > 1 {
+        return Ok(None);
+    }
+    Ok(Some(satisfiable[0]))
+}
 
-    let (end, open_ended) = if end_str.trim().is_empty() {
-        (total_len - 1, true)
-    } else {
-        let parsed_end: u64 = end_str
-            .trim()
-            .parse()
-            .map_err(|_| RangeParseError::NotSatisfiable)?;
-        if parsed_end < start {
-            return Err(RangeParseError::NotSatisfiable);
-        }
-        (parsed_end.min(total_len - 1), false)
+fn if_range_matches(
+    if_range: Option<&HeaderValue>,
+    strong_etag: &str,
+    last_modified: Option<&str>,
+) -> bool {
+    let Some(val) = if_range else {
+        return true;
     };
-
-    Ok(Some(ByteRange {
-        start,
-        end,
-        open_ended,
-    }))
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        return trimmed == strong_etag;
+    }
+    last_modified.is_some_and(|lm| trimmed == lm)
 }
 
 struct GuardedTakeReader<R> {
@@ -263,20 +304,12 @@ pub async fn handle_stream(
                 AppError::internal(err.to_string())
             })?;
     } else if !query.title.is_empty() || !query.poster.is_empty() || !query.category.is_empty() {
-        let _ = state.engine.set_torrent(
-            &hash,
-            &query.title,
-            &query.poster,
-            &query.category,
-            "",
-        );
+        let _ = state
+            .engine
+            .set_torrent(&hash, &query.title, &query.poster, &query.category, "");
     }
 
-    let timeout_secs = state
-        .settings
-        .read()
-        .torrent_disconnect_timeout
-        .max(5) as u64;
+    let timeout_secs = state.settings.read().torrent_disconnect_timeout.max(5) as u64;
     let status = state
         .engine
         .wait_for_info(&hash, Duration::from_secs(timeout_secs))
@@ -366,17 +399,30 @@ async fn stream_torrent_file(
         )));
     }
 
+    let etag_hex = hex::encode(format!("{hash}/{}", mapped.path).as_bytes());
+    let etag_str = format!("\"{etag_hex}\"");
+    let last_modified_str = (timestamp > 0).then(|| format_http_date(timestamp));
+
     let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let parsed_range = match parse_byte_range(range_hdr, total_len) {
-        Ok(r) => r,
-        Err(RangeParseError::NotSatisfiable) => {
-            let mut h = HeaderMap::new();
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                h.insert(header::CONTENT_RANGE, v);
+    let range_allowed = if_range_matches(
+        req_headers.get(header::IF_RANGE),
+        &etag_str,
+        last_modified_str.as_deref(),
+    );
+    let parsed_range = if range_allowed {
+        match parse_byte_range(range_hdr, total_len) {
+            Ok(r) => r,
+            Err(RangeParseError::NotSatisfiable) => {
+                let mut h = HeaderMap::new();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    h.insert(header::CONTENT_RANGE, v);
+                }
+                h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h).into_response());
             }
-            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h).into_response());
         }
+    } else {
+        None
     };
 
     let (status_code, start, end, explicit_end) = match parsed_range {
@@ -388,11 +434,7 @@ async fn stream_torrent_file(
         ),
         None => (StatusCode::OK, 0, total_len.saturating_sub(1), None),
     };
-    let content_len = if total_len == 0 {
-        0
-    } else {
-        end - start + 1
-    };
+    let content_len = if total_len == 0 { 0 } else { end - start + 1 };
 
     let mut out_headers = HeaderMap::new();
     // Intentional Go parity (reference_torrserver/server/torr/stream.go:137):
@@ -422,12 +464,11 @@ async fn stream_torrent_file(
         out_headers.insert(HeaderName::from_static("x-stream-timeout"), val);
     }
 
-    let etag_hex = hex::encode(format!("{hash}/{}", mapped.path).as_bytes());
-    if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{etag_hex}\"")) {
+    if let Ok(etag_val) = HeaderValue::from_str(&etag_str) {
         out_headers.insert(header::ETAG, etag_val);
     }
-    if timestamp > 0
-        && let Ok(lm_val) = HeaderValue::from_str(&format_http_date(timestamp))
+    if let Some(ref lm_str) = last_modified_str
+        && let Ok(lm_val) = HeaderValue::from_str(lm_str)
     {
         out_headers.insert(header::LAST_MODIFIED, lm_val);
     }
@@ -438,7 +479,10 @@ async fn stream_torrent_file(
     }
 
     let fname = mapped.path.rsplit('/').next().unwrap_or("stream.bin");
-    if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename*=UTF-8''{}", escape_path_segment(fname))) {
+    if let Ok(cd) = HeaderValue::from_str(&format!(
+        "inline; filename*=UTF-8''{}",
+        escape_path_segment(fname)
+    )) {
         out_headers.insert(header::CONTENT_DISPOSITION, cd);
     }
 
@@ -456,12 +500,37 @@ async fn stream_torrent_file(
         return Ok((status_code, out_headers).into_response());
     }
 
-    // Mark file viewed once via in-memory cache (avoids redb read/write on every range seek).
+    // Mark file viewed once via insert-only blocking task (never blocks async executor or overwrites timecode).
     if !state.config.read_only && !state.is_file_viewed(hash, mapped.ts_id) {
-        if let Err(err) = state.db.set_viewed(hash, mapped.ts_id, 0.0, false) {
-            tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "failed to persist viewed flag");
-        } else {
-            state.set_viewed_cached(hash, mapped.ts_id, 0.0, false);
+        let db = state.db.clone();
+        let hash_owned = hash.to_owned();
+        let ts_id = mapped.ts_id;
+        match tokio::task::spawn_blocking(move || {
+            let inserted = db.set_viewed_if_absent(&hash_owned, ts_id, 0.0, false)?;
+            let existing = if inserted {
+                None
+            } else {
+                db.list_viewed(&hash_owned)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|v| v.file_index == ts_id))
+            };
+            Ok::<_, anyhow::Error>((inserted, existing))
+        })
+        .await
+        {
+            Ok(Ok((true, _))) => {
+                state.set_viewed_cached_if_absent(hash, mapped.ts_id, 0.0, false);
+            }
+            Ok(Ok((false, Some(v)))) => {
+                state.set_viewed_cached_if_absent(hash, mapped.ts_id, v.timecode, true);
+            }
+            Ok(Ok((false, None))) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "failed to persist viewed flag");
+            }
+            Err(err) => {
+                tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "viewed persistence task panicked");
+            }
         }
     }
 
@@ -561,8 +630,8 @@ mod tests {
     use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
     use librqbit::{
-        AddTorrent, AddTorrentOptions, ConnectionOptions, ListenerMode, ListenerOptions,
-        Session, SessionOptions,
+        AddTorrent, AddTorrentOptions, ConnectionOptions, ListenerMode, ListenerOptions, Session,
+        SessionOptions,
         storage::{StorageFactoryExt, filesystem::FilesystemStorageFactory},
     };
     use parking_lot::RwLock;
@@ -571,11 +640,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        api::build_router,
-        auth::AuthStore,
-        db::TorrDb,
-        engine::TorrEngine,
-        models::Viewed,
+        api::build_router, auth::AuthStore, db::TorrDb, engine::TorrEngine, models::Viewed,
         state::AppConfig,
     };
 
@@ -694,6 +759,7 @@ mod tests {
                 config.read_only,
                 config.embedded_android,
             ),
+            settings_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_tx,
             shutdown_reason: Arc::new(parking_lot::Mutex::new(None)),
         };
@@ -754,6 +820,25 @@ mod tests {
             parse_byte_range(Some("bytes=-0"), 1000),
             Err(RangeParseError::NotSatisfiable)
         );
+        // Multi-range: first member unsatisfiable, second valid -> serves single valid range 0-9.
+        assert_eq!(
+            parse_byte_range(Some("bytes=1000-,0-9"), 1000).unwrap(),
+            Some(ByteRange {
+                start: 0,
+                end: 9,
+                open_ended: false
+            })
+        );
+        // Multi-range with multiple valid ranges -> fallback to full 200 OK (Ok(None)).
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-9,990-999"), 1000).unwrap(),
+            None
+        );
+        // All members unsatisfiable -> 416.
+        assert_eq!(
+            parse_byte_range(Some("bytes=1000-,2000-"), 1000),
+            Err(RangeParseError::NotSatisfiable)
+        );
     }
 
     #[tokio::test]
@@ -770,7 +855,10 @@ mod tests {
 
         let (torrent_bytes, info_hash) = build_multi_file_torrent(
             "ShowBundle",
-            &[("episode1.mkv", &video_bytes), ("episode1.rus.srt", &srt_bytes)],
+            &[
+                ("episode1.mkv", &video_bytes),
+                ("episode1.rus.srt", &srt_bytes),
+            ],
             64 * 1024,
         );
 
@@ -922,7 +1010,75 @@ mod tests {
             .expect("416");
         assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        // 5. Playback marked file viewed automatically
+        // 4b. If-Range matching, stale, weak validators, and multi-range HTTP responses
+        let meta_head = client
+            .head(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .send()
+            .await
+            .expect("meta head");
+        let play_etag = meta_head
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let match_if_range = client
+            .get(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .header(header::RANGE, "bytes=0-99")
+            .header(header::IF_RANGE, &play_etag)
+            .send()
+            .await
+            .expect("matching If-Range");
+        assert_eq!(match_if_range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(match_if_range.bytes().await.unwrap().len(), 100);
+
+        // Stale ETag + unsatisfiable range must still serve full 200 OK (ignore Range completely).
+        let stale_if_range = client
+            .get(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .header(header::RANGE, format!("bytes={video_len}-"))
+            .header(header::IF_RANGE, "\"stale-etag\"")
+            .send()
+            .await
+            .expect("stale If-Range");
+        assert_eq!(stale_if_range.status(), StatusCode::OK);
+        assert_eq!(stale_if_range.bytes().await.unwrap().len(), video_len);
+
+        // Weak ETag validator in If-Range must be rejected -> full 200 OK.
+        let weak_if_range = client
+            .get(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .header(header::RANGE, "bytes=0-99")
+            .header(header::IF_RANGE, format!("W/{play_etag}"))
+            .send()
+            .await
+            .expect("weak If-Range");
+        assert_eq!(weak_if_range.status(), StatusCode::OK);
+        assert_eq!(weak_if_range.bytes().await.unwrap().len(), video_len);
+
+        // Multi-range: `bytes=100000000-,0-9` -> 206 with 0-9; `bytes=0-9,990-999` -> 200 OK.
+        let multi_partial = client
+            .get(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .header(header::RANGE, format!("bytes={video_len}-,0-9"))
+            .send()
+            .await
+            .expect("multi one valid");
+        assert_eq!(multi_partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            multi_partial.bytes().await.unwrap().as_ref(),
+            &video_bytes[0..10]
+        );
+
+        let multi_full = client
+            .get(format!("{base}/play/{info_hash}/{mkv_id}"))
+            .header(header::RANGE, "bytes=0-9,990-999")
+            .send()
+            .await
+            .expect("multi both valid");
+        assert_eq!(multi_full.status(), StatusCode::OK);
+        assert_eq!(multi_full.bytes().await.unwrap().len(), video_len);
+
+        // 5. Playback marked file viewed automatically without overwriting an explicit timecode.
         let viewed: Vec<Viewed> = client
             .post(format!("{base}/viewed"))
             .json(&serde_json::json!({ "action": "list", "hash": info_hash }))
@@ -1036,7 +1192,9 @@ mod tests {
 
         // /stream with non-magnet http link -> 400 wrong link when unauth
         let bad_link = client
-            .get(format!("{base}/stream?link=http://example.com/a.torrent&play"))
+            .get(format!(
+                "{base}/stream?link=http://example.com/a.torrent&play"
+            ))
             .send()
             .await
             .expect("bad unauth link");
@@ -1097,4 +1255,3 @@ mod tests {
         state.engine.stop().await;
     }
 }
-

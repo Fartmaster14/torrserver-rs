@@ -123,8 +123,14 @@ pub fn build_router(state: AppState) -> Router {
     let public_or_conditional = Router::new()
         .route("/echo", get(echo))
         .route("/poster/search", get(handle_poster_search))
-        .route("/stream", get(stream::handle_stream).head(stream::handle_stream))
-        .route("/stream/", get(stream::handle_stream).head(stream::handle_stream))
+        .route(
+            "/stream",
+            get(stream::handle_stream).head(stream::handle_stream),
+        )
+        .route(
+            "/stream/",
+            get(stream::handle_stream).head(stream::handle_stream),
+        )
         .route(
             "/stream/{*fname}",
             get(stream::handle_stream).head(stream::handle_stream),
@@ -199,15 +205,18 @@ async fn handle_restart(
     }
     ensure_loopback_when_unauthed(&state, &headers, peer_ip.and_then(|p| p.0.0))?;
     if state.config.embedded_android {
+        let _op_guard = state.settings_op_lock.lock().await;
         let sets = state.settings.read().clone();
         state
             .engine
             .force_hot_restart()
             .await
             .map_err(|err| AppError::internal(format!("embedded hot restart failed: {err:#}")))?;
-        if let Err(err) = state.tls.apply_settings(&sets).await {
-            tracing::warn!(error = %err, "failed to refresh TLS during embedded hot restart");
-        }
+        state
+            .tls
+            .apply_settings(&sets)
+            .await
+            .map_err(|err| AppError::internal(format!("embedded TLS restart failed: {err:#}")))?;
         return Ok(Json(json!({
             "status": "restarted",
             "mode": "embedded_hot_restart"
@@ -237,11 +246,12 @@ async fn handle_update_check(
         query.force.as_deref().map(str::trim),
         Some("1") | Some("true") | Some("yes")
     );
-    let res = state
-        .updater
-        .check_update(force)
-        .await
-        .map_err(|err| AppError::new(StatusCode::BAD_GATEWAY, format!("update check failed: {err:#}")))?;
+    let res = state.updater.check_update(force).await.map_err(|err| {
+        AppError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("update check failed: {err:#}"),
+        )
+    })?;
     Ok(Json(res))
 }
 
@@ -299,6 +309,7 @@ async fn handle_settings(
                 tracing::warn!("/settings set missing sets payload");
                 AppError::bad_request("sets is empty")
             })?;
+            let _op_guard = state.settings_op_lock.lock().await;
             let prev = state.settings.read().clone();
             let mut normalized = incoming;
             normalized.normalize();
@@ -313,16 +324,15 @@ async fn handle_settings(
             if tls_changed {
                 state
                     .tls
-                    .validate_settings(&normalized)
+                    .validate_settings_async(&normalized)
+                    .await
                     .map_err(|err| AppError::bad_request(err.to_string()))?;
             }
             state.engine.reconfigure(&normalized).await.map_err(|err| {
                 tracing::error!(error = %err, "failed to hot-reconfigure engine on /settings set");
                 AppError::internal(err.to_string())
             })?;
-            if tls_changed
-                && let Err(err) = state.tls.apply_settings(&normalized).await
-            {
+            if tls_changed && let Err(err) = state.tls.apply_settings(&normalized).await {
                 let _ = state.engine.reconfigure(&prev).await;
                 return Err(AppError::bad_request(err.to_string()));
             }
@@ -342,6 +352,7 @@ async fn handle_settings(
                     "cannot reset settings to SslPort = 0 while --ssl-only is enabled",
                 ));
             }
+            let _op_guard = state.settings_op_lock.lock().await;
             let saved = state.db.reset_btsets().map_err(|err| {
                 tracing::error!(error = %err, "failed to reset BTSets");
                 AppError::internal(err.to_string())
@@ -473,7 +484,9 @@ async fn handle_poster_search(
     Query(params): Query<PosterSearchQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     if !state.config.search_without_auth
-        && auth_ctx.as_ref().is_some_and(|ctx| ctx.0.required && ctx.0.user.is_none())
+        && auth_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.0.required && ctx.0.user.is_none())
     {
         return Ok(crate::auth::unauthorized_response());
     }
@@ -509,14 +522,10 @@ async fn handle_db_import(
     }
 
     let mut uploaded: Option<Vec<u8>> = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "invalid multipart upload in /db/import");
-            AppError::bad_request(format!("invalid multipart body: {err}"))
-        })?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|err| {
+        tracing::warn!(error = %err, "invalid multipart upload in /db/import");
+        AppError::bad_request(format!("invalid multipart body: {err}"))
+    })? {
         if let Ok(bytes) = field.bytes().await
             && !bytes.is_empty()
         {
@@ -529,6 +538,7 @@ async fn handle_db_import(
         tracing::warn!("/db/import rejected: missing config.db file");
         AppError::bad_request("missing config.db file")
     })?;
+    let _op_guard = state.settings_op_lock.lock().await;
     let db = state.db.clone();
     let stats = tokio::task::spawn_blocking(move || db.import_bbolt_bytes(&raw_bytes))
         .await
@@ -637,6 +647,7 @@ async fn handle_update_storage_settings(
         }
     }
 
+    let _op_guard = state.settings_op_lock.lock().await;
     let mut updated = state.settings.read().clone();
     if let Some(s) = settings_pref {
         updated.store_settings_in_json = s == "json";
@@ -1000,7 +1011,11 @@ mod tests {
     async fn echo_returns_server_version() {
         let (base, _dir, _rx) = spawn_test_server(false, None).await;
         let client = reqwest::Client::new();
-        let resp = client.get(format!("{base}/echo")).send().await.expect("GET /echo");
+        let resp = client
+            .get(format!("{base}/echo"))
+            .send()
+            .await
+            .expect("GET /echo");
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.text().await.expect("body");
         assert_eq!(body, SERVER_VERSION);
@@ -1214,7 +1229,11 @@ mod tests {
         let client = reqwest::Client::new();
 
         // /echo stays public
-        let echo_resp = client.get(format!("{base}/echo")).send().await.expect("echo");
+        let echo_resp = client
+            .get(format!("{base}/echo"))
+            .send()
+            .await
+            .expect("echo");
         assert_eq!(echo_resp.status(), StatusCode::OK);
 
         // /settings without creds -> 401 + WWW-Authenticate
@@ -1226,7 +1245,10 @@ mod tests {
             .expect("unauth settings");
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
-            unauth.headers().get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
+            unauth
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
             Some("Basic realm=Authorization Required")
         );
 
@@ -1383,9 +1405,19 @@ mod tests {
         assert_eq!(waf_body["referer_enabled"], true);
 
         // /stat, /magnets, /playlistall/all.m3u, /ffp/{hash}/{id}, /subs/{hash}/{id}
-        let stat_resp = client.get(format!("{base}/stat")).send().await.expect("stat");
+        let stat_resp = client
+            .get(format!("{base}/stat"))
+            .send()
+            .await
+            .expect("stat");
         assert_eq!(stat_resp.status(), StatusCode::OK);
-        assert!(stat_resp.text().await.expect("text").contains("torrserver-rs"));
+        assert!(
+            stat_resp
+                .text()
+                .await
+                .expect("text")
+                .contains("torrserver-rs")
+        );
 
         let mag_resp = client
             .get(format!("{base}/magnets"))
@@ -1438,7 +1470,10 @@ mod tests {
             .expect("head dl");
         assert_eq!(dl_head.status(), StatusCode::OK);
         assert_eq!(
-            dl_head.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            dl_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
             Some("1048576")
         );
 
@@ -1483,10 +1518,19 @@ mod tests {
 
         for (path, body) in [
             ("/settings", json!({ "action": "def" })),
-            ("/viewed", json!({ "action": "set", "hash": "abc", "file_index": 1 })),
-            ("/viewed", json!({ "action": "rem", "hash": "abc", "file_index": 1 })),
+            (
+                "/viewed",
+                json!({ "action": "set", "hash": "abc", "file_index": 1 }),
+            ),
+            (
+                "/viewed",
+                json!({ "action": "rem", "hash": "abc", "file_index": 1 }),
+            ),
             ("/storage/settings", json!({ "settings": "json" })),
-            ("/waf", json!({ "whitelist": "", "blacklist": "", "referers": "" })),
+            (
+                "/waf",
+                json!({ "whitelist": "", "blacklist": "", "referers": "" }),
+            ),
         ] {
             let r = client
                 .post(format!("{base}{path}"))
@@ -1641,7 +1685,11 @@ mod tests {
             "https"
         );
         assert_eq!(
-            extract_forwarded_proto(&HeaderMap::new(), Some("203.0.113.5".parse().unwrap()), true),
+            extract_forwarded_proto(
+                &HeaderMap::new(),
+                Some("203.0.113.5".parse().unwrap()),
+                true
+            ),
             "https"
         );
         assert_eq!(
@@ -1742,7 +1790,8 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
-                build_router(state_wa).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                build_router(state_wa)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await;
         });
@@ -2298,7 +2347,9 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         assert_eq!(mediabase_resp.status(), StatusCode::OK);
         let mb_json: Value = mediabase_resp.json().await.expect("mediabase json");
         assert!(
-            mb_json["base"].as_str().is_some_and(|s| s.starts_with("https://")),
+            mb_json["base"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("https://")),
             "expected https base over TLS, got {mb_json:?}"
         );
 
@@ -2320,7 +2371,11 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         // Invalid cert path via POST /settings returns 400 and preserves redb & live TLS listener.
         let mut bad_sets = initial_sets.clone();
         bad_sets.ssl_port = 8443;
-        bad_sets.ssl_cert = dir.path().join("missing.pem").to_string_lossy().into_owned();
+        bad_sets.ssl_cert = dir
+            .path()
+            .join("missing.pem")
+            .to_string_lossy()
+            .into_owned();
         bad_sets.ssl_key = key_path.to_string_lossy().into_owned();
         let bad_resp = client
             .post(format!("https://127.0.0.1:{tls_port}/settings"))
@@ -2354,7 +2409,9 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
 
         // M3: direct built-in HTTPS playlists emit https:// stream links.
         let mut info = Vec::new();
-        info.extend_from_slice(b"d6:lengthi65536e4:name8:demo.mkv12:piece lengthi16384e6:pieces20:");
+        info.extend_from_slice(
+            b"d6:lengthi65536e4:name8:demo.mkv12:piece lengthi16384e6:pieces20:",
+        );
         info.extend_from_slice(&[0x11u8; 20]);
         info.push(b'e');
         let mut torrent = Vec::new();
@@ -2609,7 +2666,10 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             .expect("POST /restart");
         assert_eq!(ok_resp.status(), StatusCode::OK);
         let body: Value = ok_resp.json().await.expect("json");
-        assert_eq!(body.get("status").and_then(Value::as_str), Some("restarting"));
+        assert_eq!(
+            body.get("status").and_then(Value::as_str),
+            Some("restarting")
+        );
 
         tokio::time::timeout(Duration::from_secs(3), rx_rw.changed())
             .await
@@ -2679,6 +2739,7 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
 
     #[tokio::test]
     async fn embedded_android_restart_shutdown_and_update_behave_safely() {
+        crate::init_crypto_provider();
         let dir = TempDir::new().expect("temp dir");
         let (state, mut rx) = AppState::initialize(AppConfig {
             port: 0,
@@ -2716,6 +2777,20 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         });
 
         let client = reqwest::Client::new();
+        let check_resp = client
+            .get(format!("http://{addr}/update/check?force=1"))
+            .send()
+            .await
+            .expect("GET /update/check");
+        assert_eq!(check_resp.status(), StatusCode::OK);
+        let check_body: Value = check_resp.json().await.expect("check json");
+        assert_eq!(check_body["can_self_update"], false);
+        assert_eq!(check_body["update_available"], false);
+        assert_eq!(
+            check_body["self_update_reason"],
+            crate::updater::EMBEDDED_ANDROID_UPDATE_REASON
+        );
+
         let apply_resp = client
             .post(format!("http://{addr}/update/apply"))
             .send()
@@ -2730,8 +2805,59 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             .expect("POST /restart");
         assert_eq!(restart_resp.status(), StatusCode::OK);
         let rbody: Value = restart_resp.json().await.expect("restart json");
-        assert_eq!(rbody.get("status").and_then(Value::as_str), Some("restarted"));
+        assert_eq!(
+            rbody.get("status").and_then(Value::as_str),
+            Some("restarted")
+        );
         assert_eq!(*rx.borrow(), crate::state::ShutdownAction::None);
+
+        // Embedded /restart must fail cleanly (never return 200) if TLS settings cannot be applied.
+        {
+            let bad_dir = TempDir::new().expect("bad tls dir");
+            let (bad_state, _bad_rx) = AppState::initialize(AppConfig {
+                port: 0,
+                ips: vec![],
+                data_dir: bad_dir.path().to_path_buf(),
+                http_auth: false,
+                read_only: false,
+                search_without_auth: false,
+                max_size: 0,
+                web_dir: None,
+                torrent_addr: None,
+                proxy_url: None,
+                torrents_dir: None,
+                ssl: false,
+                ssl_port: Some(8443),
+                ssl_cert: Some(bad_dir.path().join("missing-cert.pem")),
+                ssl_key: Some(bad_dir.path().join("missing-key.pem")),
+                ssl_ips: vec![],
+                ssl_only: false,
+                exe_path: None,
+                embedded_android: true,
+            })
+            .expect("init bad tls embedded state");
+            let bad_app = build_router(bad_state.clone());
+            let bad_l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let bad_addr = bad_l.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    bad_l,
+                    bad_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await;
+            });
+            let bad_restart = client
+                .post(format!("http://{bad_addr}/restart"))
+                .send()
+                .await
+                .expect("bad restart");
+            assert!(
+                bad_restart.status().is_server_error(),
+                "embedded /restart with bad TLS must fail, got {}",
+                bad_restart.status()
+            );
+            bad_state.engine.stop().await;
+        }
 
         let shutdown_resp = client
             .get(format!("http://{addr}/shutdown/ui_stop"))

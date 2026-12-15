@@ -22,14 +22,48 @@ pub const DEFAULT_CACHE_SIZE: i64 = 64 * 1024 * 1024;
 pub const MAX_CACHE_SIZE: i64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_CONNECTIONS_LIMIT: i32 = 500;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CategoryType {
     #[default]
     Default,
     Manual,
     All,
+    Other(String),
+}
+
+impl Serialize for CategoryType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Default => serializer.serialize_str("default"),
+            Self::Manual => serializer.serialize_str("manual"),
+            Self::All => serializer.serialize_str("all"),
+            Self::Other(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CategoryType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::Default);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Default);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "manual" => Ok(Self::Manual),
+            "all" => Ok(Self::All),
+            _ => Ok(Self::Other(raw)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -808,5 +842,26 @@ mod tests {
         assert!(sets.torznab_urls.is_empty());
         assert_eq!(sets.peers_listen_port, 65524);
         assert!(sets.torrserve_compat);
+    }
+
+    #[test]
+    fn category_type_accepts_empty_string_and_preserves_unknown_strings() {
+        let raw = r#"{"TorznabUrls":[{"Host":"https://jackett.local","CatType":""},{"Host":"https://prowlarr.local","CatType":"custom-tv"},{"Host":"https://m.local","CatType":"manual"}]}"#;
+        let sets: BTSets = serde_json::from_str(raw).expect("parse TorznabUrls CatType variants");
+        assert_eq!(sets.torznab_urls.len(), 3);
+        assert_eq!(sets.torznab_urls[0].cat_type, CategoryType::Default);
+        assert_eq!(
+            sets.torznab_urls[1].cat_type,
+            CategoryType::Other("custom-tv".to_owned())
+        );
+        assert_eq!(sets.torznab_urls[2].cat_type, CategoryType::Manual);
+
+        let rt_json = serde_json::to_string(&sets).expect("serialize");
+        let rt: BTSets = serde_json::from_str(&rt_json).expect("roundtrip");
+        assert_eq!(rt.torznab_urls[0].cat_type, CategoryType::Default);
+        assert_eq!(
+            rt.torznab_urls[1].cat_type,
+            CategoryType::Other("custom-tv".to_owned())
+        );
     }
 }
