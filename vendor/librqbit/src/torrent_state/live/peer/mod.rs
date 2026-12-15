@@ -6,6 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Instant;
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -285,6 +286,7 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+    pub handshake_at: Instant,
 }
 
 impl LivePeerState {
@@ -306,6 +308,7 @@ impl LivePeerState {
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             tx,
             connection_kind,
+            handshake_at: Instant::now(),
         }
     }
 

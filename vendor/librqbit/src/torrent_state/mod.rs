@@ -309,6 +309,12 @@ impl ManagedTorrent {
         }
     }
 
+    pub fn add_peer_addr(&self, addr: SocketAddr) -> bool {
+        self.live()
+            .and_then(|live| live.add_peer_if_not_seen(addr).ok())
+            .unwrap_or(false)
+    }
+
     /// Non-blocking variant of `live()` safe for storage eviction callbacks.
     pub(crate) fn try_live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.try_read()?;

@@ -19,7 +19,8 @@ env:
 jobs:
   web-ui:
     name: Build Web UI
-    runs-on: ubuntu-latest
+    # Private build: set the WEB_UI_RUNNER_LABELS repository variable, e.g. ["self-hosted","linux","x64"].
+    runs-on: ${{ fromJSON(vars.WEB_UI_RUNNER_LABELS || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -124,7 +125,8 @@ jobs:
   android-sdk:
     name: Android SDK (UniFFI)
     needs: web-ui
-    runs-on: ubuntu-latest
+    # Private build: set the ANDROID_SDK_RUNNER_LABELS repository variable, e.g. ["self-hosted","linux","x64"].
+    runs-on: ${{ fromJSON(vars.ANDROID_SDK_RUNNER_LABELS || '["ubuntu-latest"]') }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -250,7 +252,8 @@ jobs:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, android-sdk]
-    runs-on: ubuntu-latest
+    # Private build: set the RELEASE_RUNNER_LABELS repository variable, e.g. ["self-hosted","linux","x64"].
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNNER_LABELS || '["ubuntu-latest"]') }}
     permissions:
       contents: write
     steps:

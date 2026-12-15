@@ -127,9 +127,11 @@ impl Drop for WakeClaimGuard {
             let mut entry = self.entry.write();
             if entry.removed {
                 entry.waking = false;
+                entry.activate_cancel = None;
                 Some(Arc::clone(&entry.info_notify))
             } else if entry.generation == self.wake_gen {
                 entry.waking = false;
+                entry.activate_cancel = None;
                 if entry.handle.is_none() {
                     entry.stat = if entry.saved_in_db {
                         TorrentStat::TorrentInDB
@@ -1969,7 +1971,7 @@ impl TorrEngine {
         let wait_timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_timeout_secs);
         let info_notify = Arc::clone(&entry_arc.read().info_notify);
-        let (info_bytes, trackers, saved_in_db, wake_gen) = loop {
+        let (info_bytes, trackers, saved_in_db, wake_gen, activate_cancel) = loop {
             let notified = info_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1999,11 +2001,15 @@ impl TorrEngine {
                     entry.stat = TorrentStat::TorrentGettingInfo;
                     entry.waking = true;
                     entry.last_active.store(unix_now(), Ordering::Release);
+                    let tok = tokio_util::sync::CancellationToken::new();
+                    entry.cancel_activate();
+                    entry.activate_cancel = Some(tok.clone());
                     break (
                         entry.info_bytes.clone(),
                         entry.trackers.clone(),
                         entry.saved_in_db,
                         entry.generation,
+                        tok,
                     );
                 }
             };
@@ -2063,6 +2069,12 @@ impl TorrEngine {
 
         let session_gen_before = self.inner.session_generation.load(Ordering::Acquire);
         let sess = self.ensure_session().await?;
+        if activate_cancel.is_cancelled() {
+            bail!("torrent {key} wake was cancelled");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for torrent {key} wake");
+        }
         if self.inner.session_generation.load(Ordering::Acquire) != session_gen_before
             || self
                 .inner
@@ -2090,7 +2102,16 @@ impl TorrEngine {
         };
         let opts = self.build_add_options(Some(&key), opt_trackers)?;
 
-        let resp = sess.add_torrent(add_src, Some(opts)).await?;
+        let resp = tokio::select! {
+            biased;
+            _ = activate_cancel.cancelled() => {
+                bail!("torrent {key} wake was cancelled");
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("timed out waiting for torrent {key} wake");
+            }
+            res = sess.add_torrent(add_src, Some(opts)) => res?,
+        };
         let handle = resp
             .into_handle()
             .context("librqbit did not return handle while waking torrent")?;
@@ -2113,6 +2134,7 @@ impl TorrEngine {
             if !still_tracked || entry.removed || entry.generation != wake_gen {
                 if entry.generation == wake_gen || entry.removed {
                     entry.waking = false;
+                    entry.activate_cancel = None;
                 }
                 wake_guard.disarm();
                 entry.info_notify.notify_waiters();
@@ -2139,6 +2161,7 @@ impl TorrEngine {
                 ))
             } else if !session_still_current {
                 entry.waking = false;
+                entry.activate_cancel = None;
                 entry.stat = if entry.saved_in_db {
                     TorrentStat::TorrentInDB
                 } else {
@@ -2152,6 +2175,7 @@ impl TorrEngine {
                 ))
             } else {
                 entry.waking = false;
+                entry.activate_cancel = None;
                 entry.stat = TorrentStat::TorrentWorking;
                 entry.sync_from_handle(&handle);
                 wake_guard.disarm();
@@ -6517,5 +6541,331 @@ mod tests {
 
         engine.stop().await;
         seeder_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wake_timeout_on_unresponsive_magnet_clears_waking_and_allows_subsequent_ops() {
+        crate::init_crypto_provider();
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let mut sets = db.load_btsets().expect("sets");
+        sets.torrent_disconnect_timeout = 5; // minimum enforced wake deadline (5s)
+        sets.disable_dht = true;
+        sets.disable_upnp = true;
+        sets.enable_lpd = false;
+        sets.disable_pex = true;
+        sets.peers_listen_port = 0;
+        sets.retrackers_mode = 0;
+        sets.default_trackers.clear();
+        let engine = TorrEngine::new(cfg, db, Arc::new(RwLock::new(sets))).expect("engine");
+
+        // Local blackhole tracker: accepts TCP connections and never replies, keeping magnet wake stalled offline.
+        let blackhole = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind blackhole");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+        let blackhole_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = blackhole.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let (torrent_bytes, hash) =
+            build_minimal_single_file_torrent("unresponsive_magnet.mkv", &vec![0xABu8; 64 * 1024]);
+        let tracker_url = format!("http://{blackhole_addr}/announce");
+        let encoded_tr: String =
+            url::form_urlencoded::byte_serialize(tracker_url.as_bytes()).collect();
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=Unresponsive&tr={encoded_tr}");
+        let _ = engine
+            .add_torrent(&magnet, "Unresponsive", "", "", "", true)
+            .await
+            .expect("add magnet");
+
+        // Cancel initial background activation cleanly, then test `wake_torrent_inner` deadline path.
+        assert!(engine.drop_torrent(&hash).await.expect("drop initial"));
+        assert!(!engine.inner.torrents.get(&hash).unwrap().read().waking);
+
+        // Make entry uncached-info dormant so wake_torrent_inner runs sess.add_torrent on unresponsive magnet.
+        {
+            let entry_arc = engine.inner.torrents.get(&hash).expect("entry");
+            let mut e = entry_arc.write();
+            e.info_bytes = Bytes::new();
+            e.file_map.clear();
+        }
+        let wake_err = engine
+            .wake_torrent(&hash)
+            .await
+            .expect_err("unresponsive magnet wake must time out");
+        assert!(
+            wake_err.to_string().contains("timed out waiting for"),
+            "unexpected wake error: {wake_err}"
+        );
+
+        {
+            let entry_arc = engine.inner.torrents.get(&hash).expect("entry");
+            let e = entry_arc.read();
+            assert!(!e.waking, "waking flag must be reset after timeout");
+            assert!(
+                e.activate_cancel.is_none(),
+                "activate_cancel must be cleared after timeout"
+            );
+        }
+
+        // Subsequent operations on the same hash succeed cleanly.
+        let added = engine
+            .add_torrent_bytes(torrent_bytes, "Recovered", "", "", "", true)
+            .await
+            .expect("subsequent add_torrent_bytes must succeed after wake timeout");
+        assert_eq!(added.hash, hash);
+        assert_eq!(added.stat, TorrentStat::TorrentWorking);
+
+        engine.stop().await;
+        blackhole_task.abort();
+    }
+
+    #[tokio::test]
+    async fn seek_rotates_stalled_partial_peer_to_queued_seeder() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::init_crypto_provider();
+        let piece_len = 16 * 1024usize;
+        let num_pieces = 8usize;
+        let mut payload = vec![0u8; piece_len * num_pieces];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) % 251) as u8;
+        }
+        let (torrent_bytes, hash) =
+            build_minimal_single_file_torrent("stall_rotate_e2e.bin", &payload);
+        let info_hash_bytes: [u8; 20] = hex::decode(&hash)
+            .expect("hash hex")
+            .try_into()
+            .expect("20 bytes");
+        let payload = Arc::new(payload);
+
+        async fn spawn_bep3_peer(
+            data: Arc<Vec<u8>>,
+            piece_len: usize,
+            num_pieces: usize,
+            info_hash_bytes: [u8; 20],
+            peer_id: [u8; 20],
+            only_piece_zero: bool,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind seeder");
+            let addr = listener.local_addr().expect("seeder addr");
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let _ = sock.set_nodelay(true);
+                    let data = data.clone();
+                    tokio::spawn(async move {
+                        let mut hs = [0u8; 68];
+                        if sock.read_exact(&mut hs).await.is_err() {
+                            return;
+                        }
+                        let mut reply_hs = [0u8; 68];
+                        reply_hs[0] = 19;
+                        reply_hs[1..20].copy_from_slice(b"BitTorrent protocol");
+                        reply_hs[28..48].copy_from_slice(&info_hash_bytes);
+                        reply_hs[48..68].copy_from_slice(&peer_id);
+                        if sock.write_all(&reply_hs).await.is_err() {
+                            return;
+                        }
+                        let bf_len = num_pieces.div_ceil(8);
+                        let mut bf = if only_piece_zero {
+                            let mut v = vec![0u8; bf_len];
+                            v[0] = 0x80;
+                            v
+                        } else {
+                            let mut v = vec![0xFFu8; bf_len];
+                            let rem = num_pieces % 8;
+                            if rem != 0 {
+                                v[bf_len - 1] = 0xFFu8 << (8 - rem);
+                            }
+                            v
+                        };
+                        let mut initial = Vec::with_capacity(5 + bf_len + 5);
+                        initial.extend_from_slice(&((1 + bf.len()) as u32).to_be_bytes());
+                        initial.push(5);
+                        initial.append(&mut bf);
+                        initial.extend_from_slice(&1u32.to_be_bytes());
+                        initial.push(1); // unchoke
+                        if sock.write_all(&initial).await.is_err() {
+                            return;
+                        }
+                        let mut len_buf = [0u8; 4];
+                        while sock.read_exact(&mut len_buf).await.is_ok() {
+                            let msg_len = u32::from_be_bytes(len_buf) as usize;
+                            if msg_len == 0 {
+                                continue;
+                            }
+                            if msg_len > 65_536 {
+                                break;
+                            }
+                            let mut msg = vec![0u8; msg_len];
+                            if sock.read_exact(&mut msg).await.is_err() {
+                                break;
+                            }
+                            if msg[0] == 6 && msg_len == 13 {
+                                let idx =
+                                    u32::from_be_bytes(msg[1..5].try_into().unwrap()) as usize;
+                                if only_piece_zero && idx != 0 {
+                                    continue;
+                                }
+                                let begin =
+                                    u32::from_be_bytes(msg[5..9].try_into().unwrap()) as usize;
+                                let req_len =
+                                    u32::from_be_bytes(msg[9..13].try_into().unwrap()) as usize;
+                                let offset = idx * piece_len + begin;
+                                if offset + req_len <= data.len() {
+                                    let mut frame = Vec::with_capacity(13 + req_len);
+                                    frame.extend_from_slice(&((9 + req_len) as u32).to_be_bytes());
+                                    frame.push(7);
+                                    frame.extend_from_slice(&msg[1..9]);
+                                    frame.extend_from_slice(&data[offset..offset + req_len]);
+                                    if sock.write_all(&frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, task)
+        }
+
+        let (peer_a_addr, peer_a_task) = spawn_bep3_peer(
+            payload.clone(),
+            piece_len,
+            num_pieces,
+            info_hash_bytes,
+            *b"-RS0001-00000000000A",
+            true,
+        )
+        .await;
+        let (peer_b_addr, peer_b_task) = spawn_bep3_peer(
+            payload.clone(),
+            piece_len,
+            num_pieces,
+            info_hash_bytes,
+            *b"-RS0001-00000000000B",
+            false,
+        )
+        .await;
+
+        let dir = tempdir().expect("client_dir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let mut sets = db.load_btsets().expect("sets");
+        sets.connections_limit = 1;
+        sets.cache_size = 16 * 1024 * 1024;
+        sets.disable_dht = true;
+        sets.disable_upnp = true;
+        sets.enable_lpd = false;
+        sets.disable_pex = true;
+        sets.peers_listen_port = 0;
+        sets.retrackers_mode = 0;
+        sets.default_trackers.clear();
+        db.save_btsets(&sets).expect("save btsets");
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, Arc::new(RwLock::new(sets)))
+            .expect("engine");
+
+        engine
+            .add_torrent_bytes_with_peers(torrent_bytes, "StallRotateE2E", false, vec![peer_a_addr])
+            .await
+            .expect("add torrent");
+
+        // Read piece 0 from Peer A so fetched_bytes > 0 on Peer A.
+        let (mut s0, _, _) = engine
+            .open_stream_range(&hash, 1, 0, Some(piece_len as u64 - 1))
+            .await
+            .expect("open piece 0 stream");
+        let mut piece0 = vec![0u8; piece_len];
+        tokio::time::timeout(Duration::from_secs(10), s0.read_exact(&mut piece0))
+            .await
+            .expect("piece 0 timeout")
+            .expect("piece 0 read");
+        assert_eq!(&piece0[..], &payload[0..piece_len]);
+        drop(s0);
+
+        // Queue Peer B while ConnectionsLimit = 1 is saturated by Peer A.
+        let handle = {
+            let entry = engine.inner.torrents.get(&hash).expect("entry");
+            let e = entry.read();
+            e.handle.clone().expect("handle")
+        };
+        assert!(
+            handle.add_peer_addr(peer_b_addr),
+            "Peer B should be queued via add_peer_addr"
+        );
+
+        // Seek to piece 4 (missing on Peer A). Peer A must rotate out after ~10s and Peer B must serve piece 4.
+        let seek_offset = 4 * piece_len;
+        let (mut s4, _, _) = engine
+            .open_stream_range(
+                &hash,
+                1,
+                seek_offset as u64,
+                Some((seek_offset + piece_len - 1) as u64),
+            )
+            .await
+            .expect("open seek stream");
+        let mut piece4 = vec![0u8; piece_len];
+        tokio::time::timeout(Duration::from_secs(25), s4.read_exact(&mut piece4))
+            .await
+            .expect("seek read should complete after Peer A rotates to Peer B")
+            .expect("piece 4 read");
+        assert_eq!(&piece4[..], &payload[seek_offset..seek_offset + piece_len]);
+        drop(s4);
+
+        engine.stop().await;
+        peer_a_task.abort();
+        peer_b_task.abort();
     }
 }

@@ -572,6 +572,9 @@ impl TorrRamCache {
                 let Some(slot) = self.slots.get(p as usize) else {
                     continue;
                 };
+                if !slot.completed.load(Ordering::Acquire) {
+                    continue;
+                }
                 let p_abs_start = (p as u64).saturating_mul(dpl);
                 let p_len = self
                     .lengths
@@ -579,21 +582,12 @@ impl TorrRamCache {
                     .map(|v| self.lengths.piece_length(v) as u64)
                     .unwrap_or(dpl);
                 let p_abs_end = p_abs_start.saturating_add(p_len);
-                let cached_in_piece = if slot.completed.load(Ordering::Acquire) {
-                    p_len
-                } else {
-                    slot.written_bytes.load(Ordering::Acquire).min(p_len)
-                };
-                if cached_in_piece == 0 {
-                    continue;
-                }
-                // Count intersection of [p_abs_start, p_abs_start + cached_in_piece) with target ranges.
-                let cached_end = p_abs_start.saturating_add(cached_in_piece).min(p_abs_end);
+                // Count intersection of verified completed [p_abs_start, p_abs_end) with target ranges.
                 for &(r_s, r_e) in ranges {
                     let rs = file_off.saturating_add(r_s.min(file_len));
                     let re = file_off.saturating_add(r_e.min(file_len));
-                    let overlap_s = cached_end.min(rs.max(p_abs_start));
-                    let overlap_e = cached_end.min(re);
+                    let overlap_s = rs.max(p_abs_start);
+                    let overlap_e = re.min(p_abs_end);
                     if overlap_e > overlap_s {
                         sum = sum.saturating_add(overlap_e - overlap_s);
                     }
@@ -1733,5 +1727,41 @@ mod tests {
                 "protected head/tail piece {protected_p} should survive eviction before middle pieces"
             );
         }
+    }
+
+    #[test]
+    fn cached_bytes_in_file_ranges_ignores_incomplete_second_half_until_completed() {
+        let piece_len = 64 * 1024u32;
+        let total_len = 2 * piece_len as u64;
+        let lengths = Lengths::new(total_len, piece_len).expect("lengths");
+        let cache = TorrRamCache::new(
+            Id20::new([0x88; 20]),
+            lengths,
+            vec![(0, total_len)],
+            4 * piece_len as u64,
+            95,
+        );
+
+        let half = (piece_len / 2) as usize;
+        let second_half = vec![0x5Au8; half];
+        cache
+            .write_at(0, half as u64, &second_half)
+            .expect("write second half only");
+
+        assert_eq!(
+            cache.cached_bytes_in_file_ranges(0, &[(0, piece_len as u64)]),
+            0,
+            "incomplete piece must report 0 bytes in cached_bytes_in_file_ranges"
+        );
+
+        let first_half = vec![0x4Bu8; half];
+        cache.write_at(0, 0, &first_half).expect("write first half");
+        cache.mark_piece_completed(lengths.validate_piece_index(0).unwrap());
+
+        assert_eq!(
+            cache.cached_bytes_in_file_ranges(0, &[(0, piece_len as u64)]),
+            piece_len as u64,
+            "verified completed piece must report full piece length"
+        );
     }
 }

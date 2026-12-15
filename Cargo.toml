@@ -24,7 +24,7 @@ librqbit-core = { version = "9.1", default-features = false, features = ["sha1-r
 mime_guess = "2"
 parking_lot = "0.12"
 redb = "5.0"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "stream"] }
 rust-embed = { version = "8.14", features = ["mime-guess"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pemfile = "2"

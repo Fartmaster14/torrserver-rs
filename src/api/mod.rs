@@ -205,22 +205,22 @@ async fn handle_restart(
     }
     ensure_loopback_when_unauthed(&state, &headers, peer_ip.and_then(|p| p.0.0))?;
     if state.config.embedded_android {
-        let _op_guard = state.settings_op_lock.lock().await;
-        let sets = state.settings.read().clone();
-        state
-            .engine
-            .force_hot_restart()
-            .await
-            .map_err(|err| AppError::internal(format!("embedded hot restart failed: {err:#}")))?;
-        state
-            .tls
-            .apply_settings(&sets)
-            .await
-            .map_err(|err| AppError::internal(format!("embedded TLS restart failed: {err:#}")))?;
-        return Ok(Json(json!({
-            "status": "restarted",
-            "mode": "embedded_hot_restart"
-        })));
+        return tokio::spawn(async move {
+            let _op_guard = state.settings_op_lock.lock().await;
+            let sets = state.settings.read().clone();
+            state.engine.force_hot_restart().await.map_err(|err| {
+                AppError::internal(format!("embedded hot restart failed: {err:#}"))
+            })?;
+            state.tls.apply_settings(&sets).await.map_err(|err| {
+                AppError::internal(format!("embedded TLS restart failed: {err:#}"))
+            })?;
+            Ok::<_, AppError>(Json(json!({
+                "status": "restarted",
+                "mode": "embedded_hot_restart"
+            })))
+        })
+        .await
+        .map_err(|err| AppError::internal(format!("embedded restart task failed: {err}")))?;
     }
     let tx = state.shutdown_tx.clone();
     tokio::spawn(async move {
@@ -285,6 +285,52 @@ struct SettingsReq {
     sets: Option<BTSets>,
 }
 
+async fn apply_settings_atomic(state: AppState, normalized: BTSets) -> Result<(), AppError> {
+    let _op_guard = state.settings_op_lock.lock().await;
+    if state.tls.is_ssl_only() && normalized.ssl_port <= 0 {
+        return Err(AppError::bad_request(
+            "cannot disable TLS (SslPort = 0) while --ssl-only is enabled",
+        ));
+    }
+    let prev = state.settings.read().clone();
+    let tls_changed = prev.ssl_port != normalized.ssl_port
+        || prev.ssl_cert != normalized.ssl_cert
+        || prev.ssl_key != normalized.ssl_key;
+    if tls_changed {
+        state
+            .tls
+            .validate_settings_async(&normalized)
+            .await
+            .map_err(|err| AppError::bad_request(err.to_string()))?;
+    }
+    state.engine.reconfigure(&normalized).await.map_err(|err| {
+        tracing::error!(error = %err, "failed to hot-reconfigure engine on /settings");
+        AppError::internal(err.to_string())
+    })?;
+    if tls_changed && let Err(err) = state.tls.apply_settings(&normalized).await {
+        if let Err(rb_err) = state.engine.reconfigure(&prev).await {
+            tracing::error!(error = %rb_err, "failed to roll back engine after TLS settings failure");
+        }
+        return Err(AppError::bad_request(err.to_string()));
+    }
+    let saved = match state.db.save_btsets(&normalized) {
+        Ok(saved) => saved,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to save BTSets");
+            if tls_changed && let Err(rb_err) = state.tls.apply_settings(&prev).await {
+                tracing::error!(error = %rb_err, "failed to roll back TLS after DB save failure");
+            }
+            if let Err(rb_err) = state.engine.reconfigure(&prev).await {
+                tracing::error!(error = %rb_err, "failed to roll back engine after DB save failure");
+            }
+            *state.settings.write() = prev;
+            return Err(AppError::internal(err.to_string()));
+        }
+    };
+    *state.settings.write() = saved;
+    Ok(())
+}
+
 async fn handle_settings(
     State(state): State<AppState>,
     body: Bytes,
@@ -309,62 +355,26 @@ async fn handle_settings(
                 tracing::warn!("/settings set missing sets payload");
                 AppError::bad_request("sets is empty")
             })?;
-            let _op_guard = state.settings_op_lock.lock().await;
-            let prev = state.settings.read().clone();
             let mut normalized = incoming;
             normalized.normalize();
-            if state.tls.is_ssl_only() && normalized.ssl_port <= 0 {
-                return Err(AppError::bad_request(
-                    "cannot disable TLS (SslPort = 0) while --ssl-only is enabled",
-                ));
-            }
-            let tls_changed = prev.ssl_port != normalized.ssl_port
-                || prev.ssl_cert != normalized.ssl_cert
-                || prev.ssl_key != normalized.ssl_key;
-            if tls_changed {
-                state
-                    .tls
-                    .validate_settings_async(&normalized)
-                    .await
-                    .map_err(|err| AppError::bad_request(err.to_string()))?;
-            }
-            state.engine.reconfigure(&normalized).await.map_err(|err| {
-                tracing::error!(error = %err, "failed to hot-reconfigure engine on /settings set");
-                AppError::internal(err.to_string())
-            })?;
-            if tls_changed && let Err(err) = state.tls.apply_settings(&normalized).await {
-                let _ = state.engine.reconfigure(&prev).await;
-                return Err(AppError::bad_request(err.to_string()));
-            }
-            let saved = state.db.save_btsets(&normalized).map_err(|err| {
-                tracing::error!(error = %err, "failed to save BTSets");
-                AppError::internal(err.to_string())
-            })?;
-            *state.settings.write() = saved;
+            tokio::spawn(async move { apply_settings_atomic(state, normalized).await })
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("settings apply task failed: {err}"))
+                })??;
             Ok(StatusCode::OK.into_response())
         }
         "def" => {
             if state.config.read_only {
                 return Err(AppError::forbidden("read-only DB mode"));
             }
-            if state.tls.is_ssl_only() {
-                return Err(AppError::bad_request(
-                    "cannot reset settings to SslPort = 0 while --ssl-only is enabled",
-                ));
-            }
-            let _op_guard = state.settings_op_lock.lock().await;
-            let saved = state.db.reset_btsets().map_err(|err| {
-                tracing::error!(error = %err, "failed to reset BTSets");
-                AppError::internal(err.to_string())
-            })?;
-            state.engine.reconfigure(&saved).await.map_err(|err| {
-                tracing::error!(error = %err, "failed to hot-reconfigure engine on /settings def");
-                AppError::internal(err.to_string())
-            })?;
-            if let Err(err) = state.tls.apply_settings(&saved).await {
-                tracing::warn!(error = %err, "failed to apply TLS defaults on /settings def");
-            }
-            *state.settings.write() = saved;
+            let mut defaults = BTSets::default();
+            defaults.normalize();
+            tokio::spawn(async move { apply_settings_atomic(state, defaults).await })
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("settings reset task failed: {err}"))
+                })??;
             Ok(StatusCode::OK.into_response())
         }
         "" => Err(AppError::bad_request("action is empty")),
@@ -2871,5 +2881,215 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             .expect("watch open");
         assert_eq!(*rx.borrow(), crate::state::ShutdownAction::Stop);
         assert_eq!(shutdown_reason.lock().as_deref(), Some("ui_stop"));
+    }
+
+    #[tokio::test]
+    async fn settings_set_and_def_roll_back_engine_and_state_when_db_save_fails() {
+        crate::init_crypto_provider();
+        let dir = TempDir::new().expect("tempdir");
+        let (state, _rx) = AppState::initialize(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        })
+        .expect("init state");
+
+        let initial = BTSets {
+            store_settings_in_json: true,
+            cache_size: 48 * 1024 * 1024,
+            download_rate_limit: 512,
+            ..BTSets::default()
+        };
+        let saved_init = state.db.save_btsets(&initial).expect("save init");
+        *state.settings.write() = saved_init.clone();
+        state
+            .engine
+            .reconfigure(&saved_init)
+            .await
+            .expect("init engine reconfigure");
+
+        // Register a torrent so RAM cache reflects live engine limits.
+        let mut info = Vec::new();
+        info.extend_from_slice(
+            b"d6:lengthi65536e4:name12:rollback.mkv12:piece lengthi16384e6:pieces20:",
+        );
+        info.extend_from_slice(&[0x22u8; 20]);
+        info.push(b'e');
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:info");
+        torrent.extend_from_slice(&info);
+        torrent.push(b'e');
+        let torrent_bytes = Bytes::from(torrent);
+        let status = state
+            .engine
+            .add_torrent_bytes(torrent_bytes, "Rollback", "", "", "", true)
+            .await
+            .expect("add torrent");
+        let cap_before = state
+            .engine
+            .cache_state(&status.hash)
+            .flatten()
+            .expect("cache state")
+            .capacity;
+        assert_eq!(cap_before, 48 * 1024 * 1024);
+
+        // Block both `settings.json.removing` (for StoreSettingsInJson=false) and
+        // `settings.json` (for StoreSettingsInJson=true on `def`) with non-empty directories.
+        let blocker_removing = dir.path().join("settings.json.removing");
+        std::fs::create_dir_all(&blocker_removing).expect("mkdir blocker_removing");
+        std::fs::write(blocker_removing.join("keep"), b"x").expect("write blocker_removing");
+        let _ = std::fs::remove_file(dir.path().join("settings.json"));
+        let blocker_json = dir.path().join("settings.json");
+        std::fs::create_dir_all(&blocker_json).expect("mkdir blocker_json");
+        std::fs::write(blocker_json.join("keep"), b"x").expect("write blocker_json");
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut bad_set = saved_init.clone();
+        bad_set.store_settings_in_json = false;
+        bad_set.cache_size = 96 * 1024 * 1024;
+        bad_set.download_rate_limit = 0;
+
+        let resp_set = client
+            .post(format!("http://{addr}/settings"))
+            .json(&json!({ "action": "set", "sets": bad_set }))
+            .send()
+            .await
+            .expect("POST /settings set");
+        assert!(
+            resp_set.status().is_server_error(),
+            "failed DB save must return 500, got {}",
+            resp_set.status()
+        );
+        assert_eq!(state.settings.read().cache_size, 48 * 1024 * 1024);
+        assert_eq!(state.settings.read().download_rate_limit, 512);
+        assert_eq!(
+            state
+                .engine
+                .cache_state(&status.hash)
+                .flatten()
+                .expect("cache state")
+                .capacity,
+            48 * 1024 * 1024,
+            "engine RAM cache must roll back when DB save fails on /settings set"
+        );
+
+        let resp_def = client
+            .post(format!("http://{addr}/settings"))
+            .json(&json!({ "action": "def" }))
+            .send()
+            .await
+            .expect("POST /settings def");
+        assert!(
+            resp_def.status().is_server_error(),
+            "failed DB save on def must return 500, got {}",
+            resp_def.status()
+        );
+        assert_eq!(state.settings.read().cache_size, 48 * 1024 * 1024);
+        assert!(state.settings.read().store_settings_in_json);
+        assert_eq!(
+            state
+                .engine
+                .cache_state(&status.hash)
+                .flatten()
+                .expect("cache state")
+                .capacity,
+            48 * 1024 * 1024,
+            "engine RAM cache must roll back when DB save fails on /settings def"
+        );
+
+        state.engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn disconnecting_http_future_mid_embedded_restart_still_completes_hot_restart() {
+        crate::init_crypto_provider();
+        let dir = TempDir::new().expect("tempdir");
+        let (state, _rx) = AppState::initialize(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: true,
+        })
+        .expect("init state");
+
+        state
+            .engine
+            .ensure_session()
+            .await
+            .expect("initial session");
+        let gen_before = state.engine.session_generation();
+
+        // Invoke handle_restart from loopback and drop its HTTP handler future immediately mid-await.
+        {
+            let loopback = Some(axum::Extension(crate::auth::PeerIp(Some(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ))));
+            let fut = handle_restart(State(state.clone()), loopback, HeaderMap::new());
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(2), &mut fut).await;
+        }
+
+        // The spawned hot-restart task inside handle_restart must still finish and bump generation.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if state.engine.session_generation() > gen_before
+                && state.settings_op_lock.try_lock().is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            state.engine.session_generation() > gen_before,
+            "hot-restart must finish even if HTTP handler future is dropped"
+        );
+        assert!(
+            state.settings_op_lock.try_lock().is_ok(),
+            "settings_op_lock must be released after detached restart"
+        );
+
+        state.engine.stop().await;
     }
 }

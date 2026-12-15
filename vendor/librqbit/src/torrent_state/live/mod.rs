@@ -1464,6 +1464,53 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 }
 
+const CHOKED_ROTATE_TIMEOUT: Duration = Duration::from_secs(4);
+const STALL_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
+const STALL_ROTATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub(crate) struct StallRotationState {
+    last_useful_ms: u64,
+    stalled_since: Option<Instant>,
+}
+
+impl StallRotationState {
+    pub(crate) fn new(initial_useful_ms: u64) -> Self {
+        Self {
+            last_useful_ms: initial_useful_ms,
+            stalled_since: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, current_useful_ms: u64) {
+        self.last_useful_ms = current_useful_ms;
+        self.stalled_since = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_at(
+        &mut self,
+        now: Instant,
+        wants_pieces: bool,
+        current_useful_ms: u64,
+        handshake_at: Instant,
+        queued_peers: u32,
+        available_live_permits: usize,
+        grace: Duration,
+        stall_timeout: Duration,
+    ) -> bool {
+        if !wants_pieces || current_useful_ms != self.last_useful_ms {
+            self.reset(current_useful_ms);
+            return false;
+        }
+        let since = *self.stalled_since.get_or_insert(now);
+        now.saturating_duration_since(handshake_at) >= grace
+            && now.saturating_duration_since(since) >= stall_timeout
+            && queued_peers > 0
+            && available_live_permits == 0
+    }
+}
+
 impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
@@ -1878,6 +1925,7 @@ impl PeerHandler {
         batch_piece: Option<ValidPieceIndex>,
         cancel_epoch: Option<&AtomicU64>,
         loop_cancel_epoch: &mut u64,
+        stall: &mut StallRotationState,
     ) -> bool {
         loop {
             let Some(notify) = self.request_slots_changed() else {
@@ -1901,27 +1949,37 @@ impl PeerHandler {
                         return false;
                     }
                 },
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if self.should_rotate_stalled(stall) {
+                        debug!(peer = ?self.addr, "aborting chunk batch on stalled peer while queued peers wait");
+                        return false;
+                    }
+                }
             }
         }
     }
 
-    fn should_rotate_zero_fetch(&self, zero_fetch_since: &mut Option<Instant>) -> bool {
-        if self.counters.fetched_bytes.load(Ordering::Relaxed) > 0
-            || !self.state.files.wants_pieces()
-        {
-            *zero_fetch_since = None;
+    fn should_rotate_stalled(&self, stall: &mut StallRotationState) -> bool {
+        let current_useful_ms = self.counters.last_useful_at_ms.load(Ordering::Acquire);
+        let Some(handshake_at) = self.live_handshake_at() else {
             return false;
-        }
-        let since = *zero_fetch_since.get_or_insert_with(Instant::now);
-        since.elapsed() >= Duration::from_secs(4)
-            && self.state.peers.stats.queued.load(Ordering::Relaxed) > 0
-            && self.state.peer_semaphore.available_permits() == 0
+        };
+        stall.evaluate_at(
+            Instant::now(),
+            self.state.files.wants_pieces(),
+            current_useful_ms,
+            handshake_at,
+            self.state.peers.stats.queued.load(Ordering::Relaxed),
+            self.state.peer_semaphore.available_permits(),
+            STALL_HANDSHAKE_GRACE,
+            STALL_ROTATE_TIMEOUT,
+        )
     }
 
     async fn wait_for_request_slot_or_rotate(
         &self,
         choked_since: &mut Option<Instant>,
-        zero_fetch_since: &mut Option<Instant>,
+        stall: &mut StallRotationState,
     ) -> bool {
         loop {
             let Some(notify) = self.request_slots_changed() else {
@@ -1929,13 +1987,18 @@ impl PeerHandler {
             };
             let mut notified = std::pin::pin!(notify.notified());
             notified.as_mut().enable();
+            if !self.state.files.wants_pieces() {
+                *choked_since = None;
+                stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                return true;
+            }
             if self.can_send_request() {
                 *choked_since = None;
                 return true;
             }
-            if self.is_choked() && self.state.files.wants_pieces() {
+            if self.is_choked() {
                 let since = *choked_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_secs(4)
+                if since.elapsed() >= CHOKED_ROTATE_TIMEOUT
                     && self.state.peers.stats.queued.load(Ordering::Relaxed) > 0
                     && self.state.peer_semaphore.available_permits() == 0
                 {
@@ -1943,20 +2006,13 @@ impl PeerHandler {
                     return false;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
-            } else if !self.is_choked()
-                && self.state.files.wants_pieces()
-                && self.counters.fetched_bytes.load(Ordering::Relaxed) == 0
-            {
+            } else {
                 *choked_since = None;
-                if self.should_rotate_zero_fetch(zero_fetch_since) {
-                    debug!(peer = ?self.addr, "rotating stalled zero-fetch peer while queued peers wait");
+                if self.should_rotate_stalled(stall) {
+                    debug!(peer = ?self.addr, "rotating stalled peer while queued peers wait");
                     return false;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
-            } else {
-                *choked_since = None;
-                *zero_fetch_since = None;
-                notified.await;
             }
         }
     }
@@ -1985,12 +2041,15 @@ impl PeerHandler {
         };
 
         let mut choked_since: Option<Instant> = None;
-        let mut zero_fetch_since: Option<Instant> = None;
+        let mut stall =
+            StallRotationState::new(self.counters.last_useful_at_ms.load(Ordering::Acquire));
 
         loop {
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
+                choked_since = None;
+                stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
                 update_interest(self, false)?;
                 if self
                     .state
@@ -2017,6 +2076,8 @@ impl PeerHandler {
             }
 
             if !self.state.files.wants_pieces() {
+                choked_since = None;
+                stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
                 update_interest(self, false)?;
                 let mut new_piece_notify = std::pin::pin!(self.state.new_pieces_notify.notified());
                 new_piece_notify.as_mut().enable();
@@ -2032,8 +2093,17 @@ impl PeerHandler {
 
             self.state.prune_abandoned_inflight_pieces();
             update_interest(self, true)?;
-            if !aframe!(self.wait_for_request_slot_or_rotate(&mut choked_since, &mut zero_fetch_since)).await {
+            if self.should_rotate_stalled(&mut stall) {
+                debug!(peer = ?self.addr, "rotating stalled peer before request slot wait");
                 return Ok(());
+            }
+            if !aframe!(self.wait_for_request_slot_or_rotate(&mut choked_since, &mut stall)).await {
+                return Ok(());
+            }
+            if !self.state.files.wants_pieces() {
+                choked_since = None;
+                stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                continue;
             }
 
             // Acquire a piece or co-op head chunk stripe.
@@ -2060,8 +2130,8 @@ impl PeerHandler {
                         Ok(()) => debug!("woken up, new pieces might be available"),
                         Err(_) => debug!("woken up by sleep timer"),
                     }
-                    if self.should_rotate_zero_fetch(&mut zero_fetch_since) {
-                        debug!(peer = ?self.addr, "rotating idle zero-fetch peer while queued peers wait");
+                    if self.should_rotate_stalled(&mut stall) {
+                        debug!(peer = ?self.addr, "rotating idle stalled peer while queued peers wait");
                         return Ok(());
                     }
                     continue;
@@ -2091,6 +2161,7 @@ impl PeerHandler {
                     batch_piece,
                     cancel_epoch.as_deref(),
                     &mut loop_cancel_epoch,
+                    &mut stall,
                 ))
                 .await
                 {
@@ -2114,6 +2185,7 @@ impl PeerHandler {
                     batch_piece,
                     cancel_epoch.as_deref(),
                     &mut loop_cancel_epoch,
+                    &mut stall,
                 ))
                 .await
                 {
@@ -2290,6 +2362,7 @@ impl PeerHandler {
 
                 match chunk_marking_result {
                     Some(ChunkMarkingResult::Completed) => {
+                        counters.record_useful_chunk();
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
                         g.get_pieces_mut()?
@@ -2299,7 +2372,10 @@ impl PeerHandler {
                         debug!("piece={} was done by someone else, ignoring", piece.index);
                         return Ok(());
                     }
-                    Some(ChunkMarkingResult::NotCompleted) => None,
+                    Some(ChunkMarkingResult::NotCompleted) => {
+                        counters.record_useful_chunk();
+                        None
+                    }
                     None => {
                         anyhow::bail!(
                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
@@ -2547,6 +2623,12 @@ impl PeerHandler {
             .with_live(self.addr, |live| live.cancel_epoch())
     }
 
+    fn live_handshake_at(&self) -> Option<Instant> {
+        self.state
+            .peers
+            .with_live(self.addr, |live| live.handshake_at)
+    }
+
     fn notify_request_slots_changed(&self) {
         if let Some(notify) = self.request_slots_changed() {
             notify.notify_waiters();
@@ -2561,4 +2643,167 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod stall_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn stall_rotation_state_respects_grace_stall_pause_and_useful_chunks() {
+        let base = Instant::now();
+        let grace = Duration::from_secs(10);
+        let stall_timeout = Duration::from_secs(10);
+
+        // (a) Young peer (< 10s handshake) is exempt even after 10s stall? Wait: if handshake_at == base,
+        // at base + 9s it's < 10s grace so it must NOT rotate.
+        let mut state = StallRotationState::new(100);
+        assert!(!state.evaluate_at(base, true, 100, base, 1, 0, grace, stall_timeout));
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(9),
+            true,
+            100,
+            base,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // Even if stalled_since was set earlier, if handshake_at is recent (< grace), exempt.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(12),
+            true,
+            100,
+            base + Duration::from_secs(5),
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+
+        // (b) Peer that fetched earlier (useful_ms=200) then stalls >= 10s while wants_pieces()
+        // rotates iff queued > 0 && permits == 0.
+        let mut state = StallRotationState::new(200);
+        let hs = base;
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(20),
+            true,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // No queued peers -> no rotate.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(31),
+            true,
+            200,
+            hs,
+            0,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // Permits available -> no rotate.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(31),
+            true,
+            200,
+            hs,
+            1,
+            1,
+            grace,
+            stall_timeout,
+        ));
+        // Queued > 0 && permits == 0 && >= 10s stall && >= 10s grace -> rotate!
+        assert!(state.evaluate_at(
+            base + Duration::from_secs(31),
+            true,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+
+        // (c) 60s !wants_pieces() pause followed by resume produces zero rotation until a fresh 10s active stall elapses.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(91),
+            false,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // Immediately on resume: zero rotation.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(92),
+            true,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // 9s after resume: still no rotation.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(101),
+            true,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        // 10s after resume: rotates.
+        assert!(state.evaluate_at(
+            base + Duration::from_secs(102),
+            true,
+            200,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+
+        // (d) Useful chunk arrival resets stalled_since.
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(103),
+            true,
+            300,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(112),
+            true,
+            300,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        assert!(state.evaluate_at(
+            base + Duration::from_secs(113),
+            true,
+            300,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+    }
 }

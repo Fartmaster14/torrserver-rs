@@ -199,6 +199,11 @@ impl TorrDb {
         let staged_removing = if let Some(sets) = sets_opt
             && !sets.store_settings_in_json
         {
+            match fs::remove_file(&removing_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
             match fs::rename(&json_path, &removing_path) {
                 Ok(()) => true,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -209,8 +214,17 @@ impl TorrDb {
         };
 
         if let Err(err) = commit_fn() {
-            if staged_removing {
-                let _ = fs::rename(&removing_path, &json_path);
+            if staged_removing && let Err(rb_err) = fs::rename(&removing_path, &json_path) {
+                tracing::error!(
+                    error = %rb_err,
+                    commit_error = %err,
+                    "failed to restore settings.json after redb commit failure"
+                );
+                return Err(err.context(format!(
+                    "additionally failed to restore {} from {}: {rb_err}",
+                    json_path.display(),
+                    removing_path.display()
+                )));
             }
             return Err(err);
         }
@@ -781,5 +795,40 @@ mod tests {
         let viewed = db.list_viewed(h).expect("list viewed");
         let f1 = viewed.iter().find(|v| v.file_index == 1).unwrap();
         assert!((f1.timecode - 77.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn leftover_settings_json_removing_file_does_not_block_save_btsets() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+
+        let initial = BTSets {
+            store_settings_in_json: true,
+            cache_size: 64 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        db.save_btsets(&initial).expect("save initial");
+        assert!(dir.path().join("settings.json").exists());
+
+        // Simulate crash leaving a regular `settings.json.removing` file behind.
+        let stale_removing = dir.path().join("settings.json.removing");
+        std::fs::write(&stale_removing, b"{\"CacheSize\":1}").expect("write stale removing");
+
+        let mut next = initial.clone();
+        next.store_settings_in_json = false;
+        next.cache_size = 96 * 1024 * 1024;
+        let saved = db
+            .save_btsets(&next)
+            .expect("leftover settings.json.removing must be cleaned before staging");
+        assert!(!saved.store_settings_in_json);
+        assert_eq!(saved.cache_size, 96 * 1024 * 1024);
+        assert!(!dir.path().join("settings.json").exists());
+        assert!(!stale_removing.exists());
+
+        drop(db);
+        let reopened = TorrDb::open(dir.path(), false).expect("reopen redb");
+        let loaded = reopened.load_btsets().expect("reload btsets");
+        assert!(!loaded.store_settings_in_json);
+        assert_eq!(loaded.cache_size, 96 * 1024 * 1024);
     }
 }
