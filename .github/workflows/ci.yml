@@ -67,7 +67,10 @@ jobs:
           path: web-ui/dist
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --locked
+
+      - name: cargo test librqbit
+        run: cargo test -p librqbit --lib --locked

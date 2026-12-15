@@ -31,9 +31,10 @@ resolver = "2"
 _disable_disk_write_net_benchmark = []
 _disable_reconnect_test = []
 async-bt = ["async-backtrace"]
-default = [
-    "default-tls",
-    "http-api-client",
+default = ["pure-rust-sha1"]
+pure-rust-sha1 = [
+    "sha1w/sha1-pure-rust",
+    "librqbit-core/sha1-ring",
 ]
 default-tls = [
     "reqwest/default-tls",

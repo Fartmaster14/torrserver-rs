@@ -88,6 +88,9 @@ pub struct PieceTracker {
     no_coop_pieces: HashSet<ValidPieceIndex>,
 }
 
+pub type CoopOwnerStat = (PeerHandle, Duration, usize);
+pub type CoopCompletion = (Duration, Vec<CoopOwnerStat>);
+
 impl PieceTracker {
     // === CONSTRUCTION ===
 
@@ -574,7 +577,7 @@ impl PieceTracker {
     pub fn take_inflight_with_coop_owners(
         &mut self,
         piece: ValidPieceIndex,
-    ) -> Option<(Duration, Vec<(PeerHandle, Duration, usize)>)> {
+    ) -> Option<CoopCompletion> {
         let now = Instant::now();
         let mut by_owner: Vec<(PeerHandle, Instant, usize)> = Vec::new();
         if let Some(slots) = self.shared_head_chunks.remove(&piece) {

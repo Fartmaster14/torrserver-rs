@@ -2785,8 +2785,19 @@ mod stall_rotation_tests {
             grace,
             stall_timeout,
         ));
+        // Next poll arms stalled_since at 104s.
         assert!(!state.evaluate_at(
-            base + Duration::from_secs(112),
+            base + Duration::from_secs(104),
+            true,
+            300,
+            hs,
+            1,
+            0,
+            grace,
+            stall_timeout,
+        ));
+        assert!(!state.evaluate_at(
+            base + Duration::from_secs(113),
             true,
             300,
             hs,
@@ -2796,7 +2807,7 @@ mod stall_rotation_tests {
             stall_timeout,
         ));
         assert!(state.evaluate_at(
-            base + Duration::from_secs(113),
+            base + Duration::from_secs(114),
             true,
             300,
             hs,

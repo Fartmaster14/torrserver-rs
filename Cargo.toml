@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/torrserver-android"]
+members = [".", "crates/torrserver-android", "vendor/librqbit"]
 default-members = [".", "crates/torrserver-android"]
 resolver = "2"
 

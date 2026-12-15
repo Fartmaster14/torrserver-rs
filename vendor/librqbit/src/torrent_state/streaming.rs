@@ -117,7 +117,7 @@ impl TorrentStreams {
             .collect();
 
         // Always prioritize the most recently opened/seeked stream deterministically.
-        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
         let all: VecDeque<_> = entries.into_iter().map(|(_, q)| q).collect();
 
         Interleave {
@@ -589,6 +589,10 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
