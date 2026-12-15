@@ -211,29 +211,35 @@ impl BoundEmbeddedServer {
         let _ = shutdown_tx.send(ShutdownAction::Stop);
         let _ = shutdown_rx;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        if tokio::time::timeout_at(drain_deadline, tls_manager.shutdown())
-            .await
-            .is_err()
-        {
-            info!("embedded HTTPS drain timeout elapsed");
-        }
-        let mut h = http_handle;
-        match tokio::time::timeout_at(drain_deadline, &mut h).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => error!(error = %err, "embedded HTTP server exited with error"),
-            Ok(Err(err)) => error!(error = %err, "embedded HTTP server task join error"),
-            Err(_) => {
-                info!("embedded HTTP drain timeout elapsed; aborting listener");
-                h.abort();
+        let tls_drain = async {
+            if tokio::time::timeout_at(drain_deadline, tls_manager.shutdown())
+                .await
+                .is_err()
+            {
+                info!("embedded HTTPS drain timeout elapsed");
             }
-        }
-
-        if tokio::time::timeout_at(drain_deadline, engine_for_shutdown.stop())
-            .await
-            .is_err()
-        {
-            info!("embedded engine stop timeout elapsed");
-        }
+        };
+        let http_drain = async {
+            let mut h = http_handle;
+            match tokio::time::timeout_at(drain_deadline, &mut h).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => error!(error = %err, "embedded HTTP server exited with error"),
+                Ok(Err(err)) => error!(error = %err, "embedded HTTP server task join error"),
+                Err(_) => {
+                    info!("embedded HTTP drain timeout elapsed; aborting listener");
+                    h.abort();
+                }
+            }
+        };
+        let engine_drain = async {
+            if tokio::time::timeout_at(drain_deadline, engine_for_shutdown.stop())
+                .await
+                .is_err()
+            {
+                info!("embedded engine stop timeout elapsed");
+            }
+        };
+        tokio::join!(tls_drain, http_drain, engine_drain);
 
         let reason = shutdown_reason.lock().take().unwrap_or_else(|| {
             if stopped_externally {
@@ -563,5 +569,94 @@ pub async fn wait_for_shutdown(rx: &mut watch::Receiver<ShutdownAction>) -> Shut
         if rx.changed().await.is_err() {
             return ShutdownAction::Stop;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_embedded_server_stops_within_2s_with_open_stream() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = AppConfig {
+            port: 0,
+            ips: vec!["127.0.0.1".to_owned()],
+            data_dir: tmp.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: Some("127.0.0.1:0".to_owned()),
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: Vec::new(),
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: true,
+        };
+        let bound = BoundEmbeddedServer::bind(cfg, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind embedded server");
+        let port = bound.listener.local_addr().expect("local_addr").port();
+        let state = bound.state.clone();
+
+        let cancel = CancellationToken::new();
+        let cancel_serve = cancel.clone();
+        let serve_task =
+            tokio::spawn(async move { bound.serve_until_shutdown(cancel_serve).await });
+
+        // Wait briefly for engine start task, then add a 1-piece torrent with no peers
+        // so `/stream/...&play` blocks on `FileStream` until `engine.stop()` unblocks it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut info = Vec::new();
+        info.extend_from_slice(
+            b"d6:lengthi16384e4:name8:demo.mkv12:piece lengthi16384e6:pieces20:",
+        );
+        info.extend_from_slice(&[0x11u8; 20]);
+        info.push(b'e');
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:info");
+        torrent.extend_from_slice(&info);
+        torrent.push(b'e');
+        let added = state
+            .engine
+            .add_torrent_bytes(
+                Bytes::from(torrent),
+                "Embedded Drain Test",
+                "",
+                "",
+                "",
+                true,
+            )
+            .await
+            .expect("add torrent");
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect HTTP");
+        let req = format!(
+            "GET /stream/demo.mkv?link={}&index=1&play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+            added.hash
+        );
+        stream.write_all(req.as_bytes()).await.expect("write GET");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let start = tokio::time::Instant::now();
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("serve_until_shutdown should finish within 2s")
+            .expect("serve_task join");
+        assert!(outcome.stopped_externally);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(stream);
     }
 }

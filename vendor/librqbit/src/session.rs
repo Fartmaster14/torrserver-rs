@@ -559,6 +559,14 @@ struct InternalAddResult {
     name: Option<String>,
 }
 
+#[cfg(test)]
+fn ensure_test_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls_rustcrypto::provider().install_default();
+    });
+}
+
 impl Session {
     /// Create a new session with default options.
     /// The passed in folder will be used as a default unless overridden per torrent.
@@ -582,6 +590,8 @@ impl Session {
         default_output_folder: PathBuf,
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
+        #[cfg(test)]
+        ensure_test_crypto_provider();
         async move {
             let peer_id = opts
                 .peer_id

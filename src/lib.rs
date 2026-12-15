@@ -18,5 +18,8 @@ pub mod web_ui;
 
 /// Installs the pure-Rust RustCrypto TLS provider once per process.
 pub fn init_crypto_provider() {
-    let _ = rustls_rustcrypto::provider().install_default();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls_rustcrypto::provider().install_default();
+    });
 }

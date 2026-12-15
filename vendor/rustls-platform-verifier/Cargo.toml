@@ -1,0 +1,10 @@
+[package]
+name = "rustls-platform-verifier"
+version = "0.7.1"
+edition = "2024"
+description = "Pure-Rust webpki-roots shim for rustls-platform-verifier (zero JNI/C/OS-verifier deps)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+webpki-roots = "1.0"

@@ -217,6 +217,7 @@ impl AppState {
     pub fn initialize(
         config: AppConfig,
     ) -> anyhow::Result<(Self, watch::Receiver<ShutdownAction>)> {
+        crate::init_crypto_provider();
         let db = TorrDb::open(&config.data_dir, config.read_only)?;
         let mut initial_sets = db.load_btsets()?;
         if let Some(p) = config.ssl_port {

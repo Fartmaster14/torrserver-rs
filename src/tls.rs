@@ -880,4 +880,91 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
 
         mgr.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn reqwest_client_uses_pure_rust_platform_verifier_shim() {
+        crate::init_crypto_provider();
+
+        let default_client = reqwest::Client::builder()
+            .build()
+            .expect("default reqwest client should build via Verifier::new");
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        const CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICzDCCAbSgAwIBAgIJAP1mnHlpNvUSMA0GCSqGSIb3DQEBCwUAMBIxEDAOBgNVBAMTB1Rlc3Qg
+Q0EwIBcNMjYxMjE0MjAwMzUxWhgPMjA3NTAxMDEwMDAwMDBaMBIxEDAOBgNVBAMTB1Rlc3QgQ0Ew
+ggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7+2+/pC/C6XdVdBpJG6q9UKHZE0PDe2s2
+MR4EuPB6E9nYC4EzaFOWhuIpnSWXF/bz3qwJtaKGG7U7B/JjwZMr8QBcyhF3vKpaYz2PS8TKOeR7
+tQ7mc27BvNscqXk1dt5N7h1zRzAzV4hkZpWdUmMd21oFnqv2E79MoC882D1O0f5iAlsJs1Jxtcj3
+cR+DUfb2UlKhVx9onqOJjtNLPWaYunVHjsd5HcOipe15zqH9o0SZ88tny+WYJjAI6Mu5ZfSwBxVD
+HpZ5GuSBFWasQo5xNi4teBHsMct78j1UrxipPa57dN1CBGBXyqu284Ifp0mGs9vlapnWZvy36XUj
+EnOVAgMBAAGjIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMA0GCSqGSIb3DQEB
+CwUAA4IBAQAy2kAVDLOF1nx9qeqD2qo39iBseoQZgNGPxKh5WUGAQMkcEyit4cf4X+ib7EcOEbJH
+JFC1AGU5M9X8LOvQsaO2owYM1xtg8eOkI46Jm/npsj+SObAKrdu2DCyWBF/QTPoPF6qhqrltNIFd
+2VP1+sFs3L7slTYSEaKr+K9tpRrAHLQG438WpSVze+guPvARLw6D4AFYhTyf3cJyr1dY1ZqAWdkJ
++NOapHEabEfgBcZhF1u7qfyCrk9uVmenLOHvZuXvQwpJ+9ph8W/8Oe4UU6pdixf0fKkAwbWiG+Wa
+qEGb+QiRwu/to8u9LMsDj8GoTO4Bae4scsPGuOjk5DirYcHM
+-----END CERTIFICATE-----
+";
+        const LEAF_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICGzCCAQOgAwIBAgIIAQIDBAUGBwgwDQYJKoZIhvcNAQELBQAwEjEQMA4GA1UEAxMHVGVzdCBD
+QTAgFw0yNjEyMTQyMDAzNTFaGA8yMDc1MDEwMTAwMDAwMFowFDESMBAGA1UEAxMJbG9jYWxob3N0
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoY2rBIP9K29+a/lb9gFYT0loHEAWQu40tCN3oNF9
+NcrKJXkuL+KSdGLV7FMB6RL2C78KOAX8vrbR8IpixEhuV6M8MDowDAYDVR0TAQH/BAIwADAOBgNV
+HQ8BAf8EBAMCB4AwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA0GCSqGSIb3DQEBCwUAA4IB
+AQC61qPoL5cnciYx6uGIcdJ+CpU6StaOrSSeRcGU+Ax4GnAOv8rAU/a+LW80q1v/XSZquYwq6Yzu
+uRVFNO69FK5IIMSeLSe9GKoZIYNpwgKh2vkcoPlXQ4Hy9MOngn642cOF+lVfy0TqHO5QUqkBgv+r
++lp2zewQ6fyC7pMQWqUzw9diiyiCw9vmMA/iyWQ8l6vhqda+qtWw0g3BpBOJqyp7Fcdh+o/GzHhP
+9TkMQ1LuL76Zj2K4v2qd1z8v/st2/wtX54b5m4fDz5DFA01jJptkgCcmjPr+Y1vCTivwWyXLT8hw
+ktw7ZlFb8So2zlWVqCBds1C5a+WSxe5PIZiysnxR
+-----END CERTIFICATE-----
+";
+        const LEAF_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGiAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgHKWEvVd+GEoAtJzWQNusbd9mCyql
+GwP95Li+TUS4XfqgCgYIKoZIzj0DAQehRANCAAShjasEg/0rb35r+Vv2AVhPSWgcQBZC7jS0I3eg
+0X01ysoleS4v4pJ0YtXsUwHpEvYLvwo4Bfy+ttHwimLESG5XoA0wCwYDVR0PMQQDAgCA
+-----END PRIVATE KEY-----
+";
+        std::fs::write(&cert_path, LEAF_CERT_PEM).expect("write cert");
+        std::fs::write(&key_path, LEAF_KEY_PEM).expect("write key");
+
+        let router = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let (_tx, rx) = watch::channel(crate::state::ShutdownAction::None);
+        let mgr = TlsServerManager::default();
+        let port = mgr
+            .start_for_tests(router, rx, 0, &cert_path, &key_path)
+            .await
+            .expect("start_for_tests");
+        let url = format!("https://127.0.0.1:{port}/");
+
+        let default_err = default_client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("default client must reject untrusted self-signed CA cert");
+        assert!(
+            default_err.is_connect() || default_err.is_request(),
+            "unexpected error kind from default client: {default_err:?}"
+        );
+
+        let root_cert = reqwest::Certificate::from_pem(CA_CERT_PEM.as_bytes()).expect("parse cert");
+        let custom_client = reqwest::Client::builder()
+            .add_root_certificate(root_cert)
+            .build()
+            .expect("custom root reqwest client should build via Verifier::new_with_extra_roots");
+        let resp = custom_client
+            .get(&url)
+            .send()
+            .await
+            .expect("custom root client should trust self-signed cert");
+        assert!(resp.status().is_success());
+        assert_eq!(resp.text().await.expect("body"), "ok");
+
+        mgr.shutdown().await;
+    }
 }

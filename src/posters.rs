@@ -258,6 +258,7 @@ fn is_season_tag(low: &str) -> bool {
 }
 
 static POSTER_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    crate::init_crypto_provider();
     reqwest::Client::builder()
         .timeout(Duration::from_millis(3500))
         .redirect(reqwest::redirect::Policy::none())

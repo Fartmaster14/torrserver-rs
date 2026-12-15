@@ -34,7 +34,7 @@ test *args='':
 
 # Run vendored librqbit library unit tests
 test-rqbit *args='':
-    cargo test -p librqbit --lib {{args}}
+    cargo test -p librqbit --lib {{args}} -- --test-threads=1
 
 # Mandatory local verification gate before finishing a task or running review
 check: fmt-check clippy test test-rqbit

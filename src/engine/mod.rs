@@ -38,6 +38,52 @@ use crate::{
     storage::{TorrRamCache, TorrRamStorageFactory},
 };
 
+/// TTL for cached host memory statistics used by `GET /stat`.
+const MEM_STATS_TTL: Duration = Duration::from_secs(2);
+
+struct MemStatsCache {
+    sys: Option<sysinfo::System>,
+    last_refresh: Option<std::time::Instant>,
+    used_mb: u64,
+    total_mb: u64,
+}
+
+static MEM_STATS_CACHE: std::sync::LazyLock<parking_lot::Mutex<MemStatsCache>> =
+    std::sync::LazyLock::new(|| {
+        parking_lot::Mutex::new(MemStatsCache {
+            sys: sysinfo::System::new().ok(),
+            last_refresh: None,
+            used_mb: 0,
+            total_mb: 0,
+        })
+    });
+
+/// Returns cached `(used_mb, total_mb)` host memory statistics, refreshing at most once per `MEM_STATS_TTL`.
+fn cached_memory_mb() -> (u64, u64) {
+    let mut cache = MEM_STATS_CACHE.lock();
+    if cache
+        .last_refresh
+        .is_some_and(|last| last.elapsed() < MEM_STATS_TTL)
+    {
+        return (cache.used_mb, cache.total_mb);
+    }
+    let (used_mb, total_mb) = {
+        let Some(sys) = cache.sys.as_mut() else {
+            cache.last_refresh = Some(std::time::Instant::now());
+            return (0, 0);
+        };
+        sys.refresh_memory();
+        (
+            sys.used_memory() / (1024 * 1024),
+            sys.total_memory() / (1024 * 1024),
+        )
+    };
+    cache.used_mb = used_mb;
+    cache.total_mb = total_mb;
+    cache.last_refresh = Some(std::time::Instant::now());
+    (cache.used_mb, cache.total_mb)
+}
+
 /// Mapped file entry bridging 1-based TorrServer file IDs and 0-based `librqbit` file IDs.
 #[derive(Debug, Clone)]
 pub struct MappedTorrentFile {
@@ -655,6 +701,7 @@ impl TorrEngine {
         settings: Arc<RwLock<BTSets>>,
         isolated_test_mode: bool,
     ) -> anyhow::Result<Self> {
+        crate::init_crypto_provider();
         let initial_sets = settings.read().clone();
         let cap = initial_sets.cache_size.max(1024 * 1024) as u64;
         let readahead = initial_sets.reader_read_a_head.clamp(5, 100) as u8;
@@ -1947,13 +1994,13 @@ impl TorrEngine {
     /// Wakes a dormant (`TorrentInDB` or `TorrentClosed`) torrent into the live `Session`.
     /// Single-flight guarded by `ManagedEntry::waking` under `entry_arc.write()`.
     pub async fn wake_torrent(&self, hash: &str) -> anyhow::Result<TorrentStatus> {
-        self.wake_torrent_inner(hash, false).await
+        self.wake_torrent_inner(hash, None).await
     }
 
     async fn wake_torrent_inner(
         &self,
         hash: &str,
-        already_claimed: bool,
+        claimed_gen: Option<u64>,
     ) -> anyhow::Result<TorrentStatus> {
         let key = hash.to_ascii_lowercase();
         let entry_arc = self
@@ -1978,6 +2025,11 @@ impl TorrEngine {
 
             let wait_reason = {
                 let mut entry = entry_arc.write();
+                if let Some(g) = claimed_gen
+                    && (entry.removed || entry.generation != g || !entry.waking)
+                {
+                    bail!("stale wake claim for {key} (claimed_gen={g})");
+                }
                 if entry.removed {
                     entry.waking = false;
                     entry.info_notify.notify_waiters();
@@ -1986,7 +2038,9 @@ impl TorrEngine {
                 if entry.cleanup_pending > 0 {
                     Some(WakeWaitReason::Cleanup)
                 } else if entry.handle.is_some() {
-                    if already_claimed {
+                    if let Some(g) = claimed_gen
+                        && entry.generation == g
+                    {
                         entry.waking = false;
                         entry.info_notify.notify_waiters();
                     }
@@ -1995,7 +2049,7 @@ impl TorrEngine {
                         .as_ref()
                         .and_then(|id| self.inner.ram_factory.get_cache(id));
                     return Ok(entry.to_status(cache.as_deref()));
-                } else if !already_claimed && entry.waking {
+                } else if claimed_gen.is_none() && entry.waking {
                     Some(WakeWaitReason::ConcurrentWake(entry.generation))
                 } else {
                     entry.stat = TorrentStat::TorrentGettingInfo;
@@ -2016,10 +2070,12 @@ impl TorrEngine {
 
             if let Some(reason) = wait_reason {
                 if tokio::time::Instant::now() >= deadline {
-                    if already_claimed {
+                    if let Some(g) = claimed_gen {
                         let mut entry = entry_arc.write();
-                        entry.waking = false;
-                        entry.info_notify.notify_waiters();
+                        if entry.generation == g {
+                            entry.waking = false;
+                            entry.info_notify.notify_waiters();
+                        }
                     }
                     bail!("timed out waiting for torrent {key} wake");
                 }
@@ -2030,10 +2086,12 @@ impl TorrEngine {
                             bail!("torrent {key} was removed while waiting for cleanup");
                         }
                         if timed_out {
-                            if already_claimed {
+                            if let Some(g) = claimed_gen {
                                 let mut entry = entry_arc.write();
-                                entry.waking = false;
-                                entry.info_notify.notify_waiters();
+                                if entry.generation == g {
+                                    entry.waking = false;
+                                    entry.info_notify.notify_waiters();
+                                }
                             }
                             bail!("timed out waiting for torrent {key} cleanup");
                         }
@@ -2234,9 +2292,10 @@ impl TorrEngine {
             .get(&key)
             .map(|e| Arc::clone(e.value()))?;
 
-        let should_wake = {
+        let claimed_gen = {
             let mut entry = entry_arc.write();
             if entry.handle.is_none()
+                && !entry.removed
                 && !entry.waking
                 && entry.cleanup_pending == 0
                 && !self.inner.isolated_test_mode
@@ -2244,17 +2303,20 @@ impl TorrEngine {
                 entry.waking = true;
                 entry.stat = TorrentStat::TorrentGettingInfo;
                 entry.last_active.store(unix_now(), Ordering::Release);
-                true
+                Some(entry.generation)
             } else {
-                false
+                None
             }
         };
 
-        if should_wake {
+        if let Some(gen_claimed) = claimed_gen {
             let engine = self.clone();
             let wake_hash = key.clone();
             tokio::spawn(async move {
-                if let Err(err) = engine.wake_torrent_inner(&wake_hash, true).await {
+                if let Err(err) = engine
+                    .wake_torrent_inner(&wake_hash, Some(gen_claimed))
+                    .await
+                {
                     warn!(hash = %wake_hash, error = %err, "background get-wake failed");
                 }
             });
@@ -3152,16 +3214,7 @@ impl TorrEngine {
     /// Renders human-readable engine and host statistics for `GET /stat`.
     pub fn stat_text(&self) -> String {
         use std::fmt::Write;
-        let (used_mem_mb, total_mem_mb) = match sysinfo::System::new() {
-            Ok(mut sys) => {
-                sys.refresh_memory();
-                (
-                    sys.used_memory() / (1024 * 1024),
-                    sys.total_memory() / (1024 * 1024),
-                )
-            }
-            Err(_) => (0, 0),
-        };
+        let (used_mem_mb, total_mem_mb) = cached_memory_mb();
         let list = self.list_torrents();
 
         let mut out = String::new();
@@ -6867,5 +6920,160 @@ mod tests {
         engine.stop().await;
         peer_a_task.abort();
         peer_b_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stat_text_uses_cached_memory_mb_and_preserves_format() {
+        let first = cached_memory_mb();
+        let second = cached_memory_mb();
+        assert_eq!(
+            first, second,
+            "back-to-back cached_memory_mb() calls within TTL must return identical values"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let sets = db.load_btsets().expect("sets");
+        let sets_lock = Arc::new(RwLock::new(sets));
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock).expect("engine");
+        let text = engine.stat_text();
+        let expected_mem = format!("mem={}/{} MiB", first.0, first.1);
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| line.contains(&expected_mem)),
+            "stat_text header must contain '{expected_mem}', got: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_or_wake_status_after_drop_does_not_wake_or_cancel_newer_wake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: Some("127.0.0.1:0".to_owned()),
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("db");
+        let mut sets = db.load_btsets().expect("sets");
+        sets.disable_dht = true;
+        sets.disable_upnp = true;
+        sets.retrackers_mode = 0;
+        let sets_lock = Arc::new(RwLock::new(sets));
+        let engine = TorrEngine::new(cfg, db, sets_lock).expect("engine");
+
+        let mut info = Vec::new();
+        info.extend_from_slice(
+            b"d6:lengthi16384e4:name8:demo.mkv12:piece lengthi16384e6:pieces20:",
+        );
+        info.extend_from_slice(&[0x11u8; 20]);
+        info.push(b'e');
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:info");
+        torrent.extend_from_slice(&info);
+        torrent.push(b'e');
+
+        let added = engine
+            .add_torrent_bytes(Bytes::from(torrent), "Wake Gen Test", "", "", "", true)
+            .await
+            .expect("add torrent");
+        let hash = added.hash.clone();
+
+        // Drop the torrent to make it dormant and bump its generation.
+        assert!(engine.drop_torrent(&hash).await.expect("drop torrent"));
+
+        // Pause the runtime by testing both:
+        // 1) Stale claimed_gen from before drop must bail without waking or cancelling a newer wake.
+        // 2) get_or_wake_status followed immediately by drop_torrent leaves the dropped torrent dormant.
+        let entry_arc = Arc::clone(engine.inner.torrents.get(&hash).expect("entry").value());
+        let old_gen = entry_arc.read().generation;
+
+        assert!(engine.drop_torrent(&hash).await.expect("second drop"));
+        let newer_tok = tokio_util::sync::CancellationToken::new();
+        {
+            let mut entry = entry_arc.write();
+            entry.waking = true;
+            entry.activate_cancel = Some(newer_tok.clone());
+        }
+
+        let err = engine
+            .wake_torrent_inner(&hash, Some(old_gen))
+            .await
+            .expect_err("stale wake claim must bail");
+        assert!(
+            err.to_string().contains("stale wake claim"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !newer_tok.is_cancelled(),
+            "stale wake claim must not cancel newer wake token"
+        );
+        assert!(
+            entry_arc.read().waking,
+            "stale wake claim must not clear newer wake's waking flag"
+        );
+        assert!(
+            entry_arc.read().handle.is_none(),
+            "stale wake claim must not attach a handle"
+        );
+
+        // Reset waking flag, trigger get_or_wake_status, then immediately drop_torrent.
+        {
+            let mut entry = entry_arc.write();
+            entry.waking = false;
+            entry.activate_cancel = None;
+        }
+        let status = engine.get_or_wake_status(&hash).expect("status");
+        assert_eq!(status.hash, hash);
+        assert!(
+            engine
+                .drop_torrent(&hash)
+                .await
+                .expect("drop after get_or_wake")
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            entry_arc.read().handle.is_none(),
+            "dropped torrent must remain dormant after stale get_or_wake_status"
+        );
+
+        engine.stop().await;
     }
 }

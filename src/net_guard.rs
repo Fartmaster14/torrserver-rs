@@ -160,6 +160,7 @@ pub async fn fetch_public_url_bytes(
     max_bytes: usize,
     user_agent: &str,
 ) -> anyhow::Result<Vec<u8>> {
+    crate::init_crypto_provider();
     let mut current = raw.trim().to_owned();
 
     for hop in 0..=MAX_REDIRECT_HOPS {

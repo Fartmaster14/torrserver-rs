@@ -311,9 +311,16 @@ async fn apply_settings_atomic(state: AppState, normalized: BTSets) -> Result<()
         if let Err(rb_err) = state.engine.reconfigure(&prev).await {
             tracing::error!(error = %rb_err, "failed to roll back engine after TLS settings failure");
         }
+        *state.settings.write() = prev;
         return Err(AppError::bad_request(err.to_string()));
     }
-    let saved = match state.db.save_btsets(&normalized) {
+    let db = state.db.clone();
+    let to_save = normalized.clone();
+    let save_res = tokio::task::spawn_blocking(move || db.save_btsets(&to_save))
+        .await
+        .map_err(|err| anyhow::anyhow!("settings save task failed: {err}"))
+        .and_then(|res| res);
+    let saved = match save_res {
         Ok(saved) => saved,
         Err(err) => {
             tracing::error!(error = %err, "failed to save BTSets");
@@ -410,9 +417,15 @@ async fn handle_viewed(
                 return Err(AppError::forbidden("read-only DB mode"));
             }
             let track_timecode = state.settings.read().track_timecode;
-            state
-                .db
-                .set_viewed(&req.hash, req.file_index, req.timecode, track_timecode)?;
+            let db = state.db.clone();
+            let hash = req.hash.clone();
+            let file_index = req.file_index;
+            let timecode = req.timecode;
+            tokio::task::spawn_blocking(move || {
+                db.set_viewed(&hash, file_index, timecode, track_timecode)
+            })
+            .await
+            .map_err(|err| AppError::internal(format!("viewed set task failed: {err}")))??;
             state.set_viewed_cached(&req.hash, req.file_index, req.timecode, track_timecode);
             Ok(StatusCode::OK.into_response())
         }
@@ -423,7 +436,12 @@ async fn handle_viewed(
             if state.config.read_only {
                 return Err(AppError::forbidden("read-only DB mode"));
             }
-            state.db.remove_viewed(&req.hash, req.file_index)?;
+            let db = state.db.clone();
+            let hash = req.hash.clone();
+            let file_index = req.file_index;
+            tokio::task::spawn_blocking(move || db.remove_viewed(&hash, file_index))
+                .await
+                .map_err(|err| AppError::internal(format!("viewed rem task failed: {err}")))??;
             state.remove_viewed_cached(&req.hash, req.file_index);
             Ok(StatusCode::OK.into_response())
         }
@@ -549,6 +567,10 @@ async fn handle_db_import(
         AppError::bad_request("missing config.db file")
     })?;
     let _op_guard = state.settings_op_lock.lock().await;
+    let prev_tls = {
+        let cur = state.settings.read();
+        (cur.ssl_port, cur.ssl_cert.clone(), cur.ssl_key.clone())
+    };
     let db = state.db.clone();
     let stats = tokio::task::spawn_blocking(move || db.import_bbolt_bytes(&raw_bytes))
         .await
@@ -559,8 +581,29 @@ async fn handle_db_import(
         })?;
 
     if stats.imported_settings
-        && let Ok(reloaded) = state.db.load_btsets()
+        && let Ok(mut reloaded) = state.db.load_btsets()
     {
+        if state.tls.is_ssl_only() && reloaded.ssl_port <= 0 {
+            tracing::warn!(
+                imported_ssl_port = reloaded.ssl_port,
+                restored_ssl_port = prev_tls.0,
+                "imported config.db has SslPort <= 0 under --ssl-only; preserving active TLS config"
+            );
+            reloaded.ssl_port = prev_tls.0;
+            reloaded.ssl_cert = prev_tls.1;
+            reloaded.ssl_key = prev_tls.2;
+            let db = state.db.clone();
+            let to_save = reloaded.clone();
+            match tokio::task::spawn_blocking(move || db.save_btsets(&to_save)).await {
+                Ok(Ok(saved)) => reloaded = saved,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "failed to persist preserved TLS settings after db import");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "settings save task failed after db import");
+                }
+            }
+        }
         *state.settings.write() = reloaded.clone();
         if let Err(err) = state.engine.reconfigure(&reloaded).await {
             tracing::warn!(error = %err, "failed to hot-reconfigure engine after db import");
@@ -3090,6 +3133,186 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             "settings_op_lock must be released after detached restart"
         );
 
+        state.engine.stop().await;
+    }
+
+    fn build_synthetic_bbolt_settings_db(settings_json: &[u8]) -> Vec<u8> {
+        const PS: usize = 4096;
+        const PAGE_HEADER_SIZE: usize = 16;
+        const LEAF_ELEM_SIZE: usize = 16;
+        const BUCKET_HEADER_SIZE: usize = 16;
+        const FLAG_LEAF: u16 = 0x02;
+        const FLAG_META: u16 = 0x04;
+        const LEAF_BUCKET_FLAG: u32 = 0x01;
+        const META_OFFSET: usize = 16;
+        const META_MAGIC: u32 = 0xED0C_DAED;
+        const META_VERSION: u32 = 2;
+        const META_HASHABLE_LEN: usize = 56;
+
+        fn fnv1a_64(data: &[u8]) -> u64 {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in data {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            hash
+        }
+
+        fn build_leaf_page(pgid: u64, entries: &[(u32, &[u8], &[u8])]) -> Vec<u8> {
+            let header_and_elems = PAGE_HEADER_SIZE + entries.len() * LEAF_ELEM_SIZE;
+            let mut page = vec![0u8; header_and_elems];
+            page[0..8].copy_from_slice(&pgid.to_le_bytes());
+            page[8..10].copy_from_slice(&FLAG_LEAF.to_le_bytes());
+            page[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (i, (flags, k, v)) in entries.iter().enumerate() {
+                let elem_off = PAGE_HEADER_SIZE + i * LEAF_ELEM_SIZE;
+                let pos = (page.len() - elem_off) as u32;
+                page[elem_off..elem_off + 4].copy_from_slice(&flags.to_le_bytes());
+                page[elem_off + 4..elem_off + 8].copy_from_slice(&pos.to_le_bytes());
+                page[elem_off + 8..elem_off + 12].copy_from_slice(&(k.len() as u32).to_le_bytes());
+                page[elem_off + 12..elem_off + 16].copy_from_slice(&(v.len() as u32).to_le_bytes());
+                page.extend_from_slice(k);
+                page.extend_from_slice(v);
+            }
+            page
+        }
+
+        fn write_meta(page: &mut [u8], id: u64, root: u64, total_pgid: u64, txid: u64) {
+            page.fill(0);
+            page[0..8].copy_from_slice(&id.to_le_bytes());
+            page[8..10].copy_from_slice(&FLAG_META.to_le_bytes());
+            page[META_OFFSET..META_OFFSET + 4].copy_from_slice(&META_MAGIC.to_le_bytes());
+            page[META_OFFSET + 4..META_OFFSET + 8].copy_from_slice(&META_VERSION.to_le_bytes());
+            page[META_OFFSET + 8..META_OFFSET + 12].copy_from_slice(&(PS as u32).to_le_bytes());
+            page[META_OFFSET + 16..META_OFFSET + 24].copy_from_slice(&root.to_le_bytes());
+            page[META_OFFSET + 40..META_OFFSET + 48].copy_from_slice(&total_pgid.to_le_bytes());
+            page[META_OFFSET + 48..META_OFFSET + 56].copy_from_slice(&txid.to_le_bytes());
+            let sum = fnv1a_64(&page[META_OFFSET..META_OFFSET + META_HASHABLE_LEN]);
+            page[META_OFFSET + 56..META_OFFSET + 64].copy_from_slice(&sum.to_le_bytes());
+        }
+
+        let mut settings_inline = vec![0u8; BUCKET_HEADER_SIZE];
+        settings_inline.extend_from_slice(&build_leaf_page(0, &[(0, b"BitTorr", settings_json)]));
+        let root_leaf = build_leaf_page(2, &[(LEAF_BUCKET_FLAG, b"Settings", &settings_inline)]);
+
+        let total_pgid = 3u64;
+        let mut db = vec![0u8; total_pgid as usize * PS];
+        write_meta(&mut db[0..PS], 0, 2, total_pgid, 10);
+        write_meta(&mut db[PS..2 * PS], 1, 2, total_pgid, 11);
+        db[2 * PS..2 * PS + root_leaf.len()].copy_from_slice(&root_leaf);
+        db
+    }
+
+    #[tokio::test]
+    async fn db_import_ssl_only_preserves_active_tls_config() {
+        const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUMnIKMvc0L4m6cpGA9oUjvEaZedswCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjA4MTQyNloYDzIwNzYxMTIz
+MDgxNDI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQQo4v9kIrxMc2qXV3ZcaaEvFwL1JQaC7tnNTrvOQyV9GfcCw+L0+3v
+UNuTScrHcPLxXctwtXHnPOKk8w3+x5suo28wbTAdBgNVHQ4EFgQUSn2q1MY7WEP5
+dTK9AHgIcXhL3iAwHwYDVR0jBBgwFoAUSn2q1MY7WEP5dTK9AHgIcXhL3iAwDwYD
+VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI
+zj0EAwIDSAAwRQIgJD0E+BQqkGtVtyXah2au9JR8NPw0dYcdEq5NR0ydDLMCIQCw
+GZxrkV5QecMCPn2raeoZPCxMqi5sUUwAor3YNsnn8A==
+-----END CERTIFICATE-----
+";
+        const TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTXQ0Fi8oI8qimXwx
+YsNdbItdWXu8gB6ofob8zV2mlOyhRANCAAQQo4v9kIrxMc2qXV3ZcaaEvFwL1JQa
+C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
+-----END PRIVATE KEY-----
+";
+
+        let dir = TempDir::new().expect("temp dir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).expect("write cert");
+        std::fs::write(&key_path, TEST_KEY_PEM).expect("write key");
+
+        let (state, rx) = AppState::initialize(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: true,
+            ssl_port: Some(0),
+            ssl_cert: Some(cert_path.clone()),
+            ssl_key: Some(key_path.clone()),
+            ssl_ips: vec![],
+            ssl_only: true,
+            exe_path: None,
+            embedded_android: true,
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+        let tls_port = state
+            .tls
+            .start_for_tests(app.clone(), rx, 0, &cert_path, &key_path)
+            .await
+            .expect("start tls");
+        {
+            let mut s = state.settings.write();
+            s.ssl_port = i32::from(tls_port);
+            s.ssl_cert = cert_path.to_string_lossy().into_owned();
+            s.ssl_key = key_path.to_string_lossy().into_owned();
+            state.db.save_btsets(&s).expect("save initial btsets");
+        }
+
+        let bbolt_bytes = build_synthetic_bbolt_settings_db(
+            br#"{"CacheSize":67108864,"SslPort":0,"SslCert":"","SslKey":""}"#,
+        );
+        let boundary = "----SSLONLYIMPORT";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"config.db\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bbolt_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        use tower::ServiceExt;
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/db/import")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(axum::body::Body::from(body))
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot import");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let cur = state.settings.read().clone();
+        assert_eq!(cur.cache_size, 67_108_864);
+        assert_eq!(cur.ssl_port, i32::from(tls_port));
+        assert_eq!(cur.ssl_cert, cert_path.to_string_lossy().as_ref());
+        assert_eq!(cur.ssl_key, key_path.to_string_lossy().as_ref());
+
+        let persisted = state.db.load_btsets().expect("load persisted btsets");
+        assert_eq!(persisted.cache_size, 67_108_864);
+        assert_eq!(persisted.ssl_port, i32::from(tls_port));
+        assert_eq!(persisted.ssl_cert, cert_path.to_string_lossy().as_ref());
+        assert_eq!(persisted.ssl_key, key_path.to_string_lossy().as_ref());
+        assert!(state.tls.status().active);
+
+        state.tls.shutdown().await;
         state.engine.stop().await;
     }
 }

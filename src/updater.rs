@@ -550,6 +550,7 @@ impl UpdateManager {
         accept: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<reqwest::Response> {
+        crate::init_crypto_provider();
         let mut current = initial_url.trim().to_owned();
         let ua = format!("torrserver-rs/{}", env!("CARGO_PKG_VERSION"));
 
