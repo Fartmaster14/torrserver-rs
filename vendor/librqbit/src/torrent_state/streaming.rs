@@ -294,6 +294,9 @@ impl AsyncRead for FileStream {
                 .min(file_remaining)
                 .try_into()
         );
+        if bytes_to_read == 0 {
+            return Poll::Ready(Ok(()));
+        }
 
         let start = Instant::now();
         enum ReadAttempt {
@@ -326,13 +329,12 @@ impl AsyncRead for FileStream {
                                     .contiguous_downloaded_bytes(current.id, current.piece_offset)
                             })
                             .unwrap_or(0);
-                        let n = bytes_to_read.min(avail);
-                        if n == 0 {
+                        if avail == 0 {
                             self.streams
                                 .register_waker(self.stream_id, cx.waker().clone(), true);
                             return Ok(ReadAttempt::DirtyPending);
                         }
-                        n
+                        bytes_to_read.min(avail)
                     } else {
                         self.streams
                             .register_waker(self.stream_id, cx.waker().clone(), false);

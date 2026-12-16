@@ -2754,8 +2754,8 @@ impl TorrEngine {
         }
         let lookahead = ctx
             .piece_len
-            .saturating_mul(4)
-            .clamp(4 * 1024 * 1024, 16 * 1024 * 1024)
+            .saturating_mul(8)
+            .clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
             .min(span);
         let mut stream = ctx
             .handle
@@ -7306,6 +7306,111 @@ mod tests {
         drop(dirty_stream);
         drop(clean_stream);
         seeder_task.abort();
+        engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dirty_stream_empty_read_buf_returns_ready_without_parking() {
+        use sha1::{Digest, Sha1};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let piece_len = 64 * 1024usize;
+        let payload = vec![0x5Au8; piece_len];
+        let pieces_sha1: Vec<u8> = Sha1::digest(&payload).to_vec();
+
+        let mut info = Vec::new();
+        info.extend_from_slice(format!("6:lengthi{piece_len}e").as_bytes());
+        info.extend_from_slice(b"4:name13:EmptyRead.bin");
+        info.extend_from_slice(format!("12:piece lengthi{piece_len}e").as_bytes());
+        info.extend_from_slice(format!("6:pieces{}:", pieces_sha1.len()).as_bytes());
+        info.extend_from_slice(&pieces_sha1);
+        let mut info_dict = b"d".to_vec();
+        info_dict.extend_from_slice(&info);
+        info_dict.push(b'e');
+        let mut raw_torrent = Vec::new();
+        raw_torrent.extend_from_slice(b"d4:info");
+        raw_torrent.extend_from_slice(&info_dict);
+        raw_torrent.push(b'e');
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let settings = BTSets {
+            responsive_mode: true,
+            disable_dht: true,
+            disable_upnp: true,
+            enable_dlna: false,
+            peers_listen_port: 0,
+            ..Default::default()
+        };
+
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, Arc::new(RwLock::new(settings)))
+            .expect("engine");
+        let added = engine
+            .add_torrent_bytes(Bytes::from(raw_torrent), "EmptyRead", "", "", "", true)
+            .await
+            .expect("add torrent");
+
+        let (mut dirty_stream, _, _) = engine
+            .open_stream_range(&added.hash, 1, 0, None)
+            .await
+            .expect("open dirty stream");
+
+        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let mut empty = [];
+        let mut empty_buf = ReadBuf::new(&mut empty);
+        let poll_empty = std::pin::Pin::new(&mut dirty_stream).poll_read(&mut cx, &mut empty_buf);
+        assert!(
+            matches!(poll_empty, Poll::Ready(Ok(()))),
+            "empty ReadBuf must return Poll::Ready(Ok(())) without parking, got {poll_empty:?}"
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        let mut non_empty = [0u8; 16];
+        let mut non_empty_buf = ReadBuf::new(&mut non_empty);
+        let poll_non_empty =
+            std::pin::Pin::new(&mut dirty_stream).poll_read(&mut cx, &mut non_empty_buf);
+        assert!(
+            matches!(poll_non_empty, Poll::Pending),
+            "incomplete piece with non-empty ReadBuf must park with Poll::Pending, got {poll_non_empty:?}"
+        );
+
+        drop(dirty_stream);
         engine.stop().await;
     }
 }

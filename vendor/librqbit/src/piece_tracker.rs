@@ -318,12 +318,12 @@ impl PieceTracker {
             };
 
             // Pass 1: completely unclaimed and undownloaded chunks (wrap from head_start_chunk on pos == 0)
-            let all_chunks: Vec<ChunkInfo> = lengths.iter_chunk_infos(head).collect();
-            let pass1_iter: Box<dyn Iterator<Item = &ChunkInfo>> = match start_idx {
-                Some(sc) => Box::new(all_chunks.iter().skip(sc).chain(all_chunks.iter().take(sc))),
-                None => Box::new(all_chunks.iter()),
-            };
-            for &ci in pass1_iter {
+            let sc = start_idx.unwrap_or(0);
+            for ci in lengths
+                .iter_chunk_infos(head)
+                .skip(sc)
+                .chain(lengths.iter_chunk_infos(head).take(sc))
+            {
                 if picked.len() >= stripe {
                     break;
                 }
@@ -576,8 +576,10 @@ impl PieceTracker {
 
         // Update ownership (piece stays in inflight, just changes owner)
         let info = self.inflight.get_mut(&piece)?;
+        let now = Instant::now();
         info.peer = req.peer;
-        info.started = Instant::now();
+        info.started = now;
+        info.last_chunk_at = now;
 
         Some(AcquireResult::Stolen {
             piece,
@@ -1992,5 +1994,58 @@ mod tests {
         assert_eq!(ip1_after.peer, peer(3));
         assert!(ip1_after.started.elapsed() < Duration::from_millis(200));
         assert!(ip1_after.last_chunk_at.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn test_try_steal_refreshes_last_chunk_at_against_urgent_resteal() {
+        let num_pieces = 2u32;
+        let chunks = make_test_chunk_tracker(num_pieces);
+        let mut tracker = PieceTracker::new(chunks);
+        let file_infos = make_test_file_infos(num_pieces);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let lengths = *tracker.chunks().get_lengths();
+        let p0 = lengths.validate_piece_index(0).unwrap();
+
+        tracker.reserve_piece(p0, peer(1));
+        let stale = Instant::now() - Duration::from_secs(5);
+        if let Some(ip0) = tracker.inflight.get_mut(&p0) {
+            ip0.started = stale;
+            ip0.last_chunk_at = stale;
+        }
+
+        let steal_req = AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(100)),
+            priority_pieces: vec![p0].into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        };
+        let stolen = tracker.try_steal(&steal_req, 2.0, Some(Duration::from_secs(4)));
+        assert!(
+            matches!(stolen, Some(AcquireResult::Stolen { piece, from_peer }) if piece == p0 && from_peer == peer(1)),
+            "expected try_steal to steal p0 from peer(1), got {stolen:?}"
+        );
+
+        let ip0_after = tracker.get_inflight(p0).unwrap();
+        assert_eq!(ip0_after.peer, peer(2));
+        assert!(ip0_after.started.elapsed() < Duration::from_millis(200));
+        assert!(ip0_after.last_chunk_at.elapsed() < Duration::from_millis(200));
+
+        let urgent_req = AcquireRequest {
+            peer: peer(3),
+            peer_avg_time: Some(Duration::from_millis(100)),
+            priority_pieces: vec![p0].into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        };
+        let resteal = tracker.try_steal_urgent(&urgent_req, &[p0]);
+        assert!(
+            resteal.is_none(),
+            "try_steal_urgent must not immediately re-steal freshly stolen piece, got {resteal:?}"
+        );
     }
 }
