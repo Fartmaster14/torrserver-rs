@@ -186,7 +186,7 @@ pub struct TorrentStateLive {
 
     pub(crate) files: FileStorage,
 
-    per_piece_locks: Vec<RwLock<()>>,
+    pub(crate) per_piece_locks: Vec<RwLock<()>>,
 
     stats: AtomicStats,
     lengths: Lengths,
@@ -1696,6 +1696,7 @@ impl PeerHandler {
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
                 let coop_multi_peer =
                     self.state.peers.stats.live.load(Ordering::Relaxed) >= 2;
+                let head_start_chunk = self.state.streams.head_chunk_offset(&self.state.lengths);
                 let acquired = pieces.acquire_streaming_chunks(
                     AcquireRequest {
                         peer: self.addr,
@@ -1713,6 +1714,7 @@ impl PeerHandler {
                     max_chunks,
                     coop_multi_peer,
                     self.state.files.max_inflight_pieces(),
+                    head_start_chunk,
                     |p| self.state.files.allow_piece_acquire(p),
                     |ci| live.has_inflight_request(ci),
                 );
@@ -2355,7 +2357,7 @@ impl PeerHandler {
                 };
             }
 
-            let completion = {
+            let (completion, notify_dirty) = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
@@ -2365,8 +2367,11 @@ impl PeerHandler {
                         counters.record_useful_chunk();
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
-                        g.get_pieces_mut()?
-                            .take_inflight_with_coop_owners(chunk_info.piece_index)
+                        (
+                            g.get_pieces_mut()?
+                                .take_inflight_with_coop_owners(chunk_info.piece_index),
+                            true,
+                        )
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         debug!("piece={} was done by someone else, ignoring", piece.index);
@@ -2374,7 +2379,7 @@ impl PeerHandler {
                     }
                     Some(ChunkMarkingResult::NotCompleted) => {
                         counters.record_useful_chunk();
-                        None
+                        (None, true)
                     }
                     None => {
                         anyhow::bail!(
@@ -2388,6 +2393,15 @@ impl PeerHandler {
             // We don't care about per piece lock anymore, as it's removed from inflight pieces.
             // It shouldn't impact perf anyway, but dropping just in case.
             drop(ppl_guard);
+
+            if notify_dirty && state.streams.has_dirty_waiters() {
+                state.streams.wake_streams_on_chunk_downloaded(
+                    chunk_info.piece_index,
+                    chunk_info.offset,
+                    chunk_info.size,
+                    &state.lengths,
+                );
+            }
 
             let (full_piece_download_time, coop_owners) = match completion {
                 Some(res) => res,

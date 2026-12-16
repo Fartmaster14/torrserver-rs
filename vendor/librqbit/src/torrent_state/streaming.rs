@@ -34,6 +34,8 @@ struct StreamState {
     position: u64,
     lookahead_bytes: u64,
     pub max_end: Option<u64>,
+    allow_dirty: bool,
+    waiting_dirty: bool,
     waker: Option<Waker>,
 }
 
@@ -62,6 +64,7 @@ impl StreamState {
 #[derive(Default)]
 pub(crate) struct TorrentStreams {
     streams: DashMap<StreamId, StreamState>,
+    dirty_waiters: AtomicUsize,
 }
 
 impl TorrentStreams {
@@ -69,18 +72,52 @@ impl TorrentStreams {
         NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn has_dirty_waiters(&self) -> bool {
+        self.dirty_waiters.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn head_chunk_offset(&self, lengths: &Lengths) -> Option<(ValidPieceIndex, u32)> {
+        self.streams
+            .iter()
+            .filter(|s| s.value().allow_dirty)
+            .max_by_key(|s| *s.key())
+            .and_then(|s| s.value().current_piece(lengths))
+            .map(|cur| {
+                (
+                    cur.id,
+                    cur.piece_offset / librqbit_core::constants::CHUNK_SIZE,
+                )
+            })
+    }
+
+    fn clear_waiting_dirty(&self, vm: &mut StreamState) {
+        if std::mem::take(&mut vm.waiting_dirty) {
+            self.dirty_waiters.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     pub(crate) fn wake_all(&self) {
         for mut w in self.streams.iter_mut() {
-            if let Some(waker) = w.value_mut().waker.take() {
+            let vm = w.value_mut();
+            self.clear_waiting_dirty(vm);
+            if let Some(waker) = vm.waker.take() {
                 waker.wake();
             }
         }
     }
 
-    fn register_waker(&self, stream_id: StreamId, waker: Waker) {
+    fn register_waker(&self, stream_id: StreamId, waker: Waker, is_dirty: bool) {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();
             vm.waker = Some(waker);
+            if is_dirty {
+                if !vm.waiting_dirty {
+                    vm.waiting_dirty = true;
+                    self.dirty_waiters.fetch_add(1, Ordering::AcqRel);
+                }
+            } else {
+                self.clear_waiting_dirty(vm);
+            }
         }
     }
 
@@ -132,22 +169,58 @@ impl TorrentStreams {
         lengths: &Lengths,
     ) {
         for mut w in self.streams.iter_mut() {
-            if w.value().current_piece(lengths).map(|p| p.id) == Some(piece_id)
-                && let Some(waker) = w.value_mut().waker.take()
+            let vm = w.value_mut();
+            if vm.current_piece(lengths).map(|p| p.id) == Some(piece_id) {
+                self.clear_waiting_dirty(vm);
+                if let Some(waker) = vm.waker.take() {
+                    debug!(
+                        stream_id = *w.key(),
+                        piece_id = piece_id.get(),
+                        "waking stream"
+                    );
+                    waker.wake();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn wake_streams_on_chunk_downloaded(
+        &self,
+        piece_id: ValidPieceIndex,
+        chunk_offset: u32,
+        chunk_size: u32,
+        lengths: &Lengths,
+    ) {
+        let chunk_end = chunk_offset.saturating_add(chunk_size);
+        for mut w in self.streams.iter_mut() {
+            let vm = w.value_mut();
+            if vm.allow_dirty
+                && vm.waiting_dirty
+                && let Some(cur) = vm.current_piece(lengths)
+                && cur.id == piece_id
+                && cur.piece_offset >= chunk_offset
+                && cur.piece_offset < chunk_end
             {
-                debug!(
-                    stream_id = *w.key(),
-                    piece_id = piece_id.get(),
-                    "waking stream"
-                );
-                waker.wake();
+                self.clear_waiting_dirty(vm);
+                if let Some(waker) = vm.waker.take() {
+                    trace!(
+                        stream_id = *w.key(),
+                        piece_id = piece_id.get(),
+                        chunk_offset,
+                        "waking dirty stream"
+                    );
+                    waker.wake();
+                }
             }
         }
     }
 
     fn drop_stream(&self, stream_id: StreamId) -> Option<StreamState> {
         debug!(stream_id, "dropping stream");
-        self.streams.remove(&stream_id).map(|s| s.1)
+        self.streams.remove(&stream_id).map(|(_, mut s)| {
+            self.clear_waiting_dirty(&mut s);
+            s
+        })
     }
 
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
@@ -164,6 +237,7 @@ pub struct FileStream {
     position: u64,
     lookahead_bytes: u64,
     pub max_end: Option<u64>,
+    allow_dirty: bool,
 
     // file params
     file_len: u64,
@@ -224,10 +298,11 @@ impl AsyncRead for FileStream {
         let start = Instant::now();
         enum ReadAttempt {
             NotHave,
+            DirtyPending,
             Paused,
             Evicted(anyhow::Error),
-            Done,
-            NeedDiskRead,
+            Done(usize),
+            NeedDiskRead(usize),
         }
 
         let attempt = poll_try_io!(self.torrent.with_state(|s| {
@@ -235,24 +310,72 @@ impl AsyncRead for FileStream {
                 crate::ManagedTorrentState::Paused(p) => (&p.chunk_tracker, &*p.files),
                 crate::ManagedTorrentState::Live(l) => {
                     let g = l.lock_read("poll_read");
-                    let have = g
-                        .get_pieces()
-                        .map(|pieces| pieces.chunks().get_have_pieces().as_slice()[current.id.get() as usize])
+                    let pieces = g.get_pieces().ok();
+                    let have = pieces
+                        .map(|pieces| {
+                            pieces.chunks().get_have_pieces().as_slice()[current.id.get() as usize]
+                        })
                         .unwrap_or(false);
-                    if !have {
+                    let read_len = if have {
+                        bytes_to_read
+                    } else if self.allow_dirty {
+                        let avail = pieces
+                            .map(|pieces| {
+                                pieces
+                                    .chunks()
+                                    .contiguous_downloaded_bytes(current.id, current.piece_offset)
+                            })
+                            .unwrap_or(0);
+                        let n = bytes_to_read.min(avail);
+                        if n == 0 {
+                            self.streams
+                                .register_waker(self.stream_id, cx.waker().clone(), true);
+                            return Ok(ReadAttempt::DirtyPending);
+                        }
+                        n
+                    } else {
                         self.streams
-                            .register_waker(self.stream_id, cx.waker().clone());
+                            .register_waker(self.stream_id, cx.waker().clone(), false);
                         return Ok(ReadAttempt::NotHave);
-                    }
+                    };
+                    let ppl = if !have && l.files.supports_piece_eviction() {
+                        match l
+                            .per_piece_locks
+                            .get(current.id.get_usize())
+                            .map(|lock| lock.try_read())
+                        {
+                            Some(None) => {
+                                cx.waker().wake_by_ref();
+                                return Ok(ReadAttempt::DirtyPending);
+                            }
+                            Some(Some(guard)) => Some(guard),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
                     drop(g);
                     if l.files.supports_piece_eviction() {
-                        let buf = &mut tbuf.initialize_unfilled()[..bytes_to_read];
-                        return Ok(match l.files.pread_exact(self.file_id, self.position, buf) {
-                            Ok(()) => ReadAttempt::Done,
-                            Err(e) => ReadAttempt::Evicted(e),
+                        let buf = &mut tbuf.initialize_unfilled()[..read_len];
+                        let res = l.files.pread_exact(self.file_id, self.position, buf);
+                        drop(ppl);
+                        return Ok(match res {
+                            Ok(()) => ReadAttempt::Done(read_len),
+                            Err(e) => {
+                                if have {
+                                    ReadAttempt::Evicted(e)
+                                } else {
+                                    self.streams.register_waker(
+                                        self.stream_id,
+                                        cx.waker().clone(),
+                                        true,
+                                    );
+                                    ReadAttempt::DirtyPending
+                                }
+                            }
                         });
                     }
-                    return Ok(ReadAttempt::NeedDiskRead);
+                    return Ok(ReadAttempt::NeedDiskRead(read_len));
                 }
                 other => anyhow::bail!("poll_read: invalid state {}", other.name()),
             };
@@ -263,16 +386,20 @@ impl AsyncRead for FileStream {
             if files.supports_piece_eviction() {
                 let buf = &mut tbuf.initialize_unfilled()[..bytes_to_read];
                 return Ok(match files.pread_exact(self.file_id, self.position, buf) {
-                    Ok(()) => ReadAttempt::Done,
+                    Ok(()) => ReadAttempt::Done(bytes_to_read),
                     Err(e) => ReadAttempt::Evicted(e),
                 });
             }
-            Ok(ReadAttempt::NeedDiskRead)
+            Ok(ReadAttempt::NeedDiskRead(bytes_to_read))
         }));
 
-        let read_outcome = match attempt {
+        let (read_len, read_outcome) = match attempt {
             ReadAttempt::NotHave => {
                 debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
+                return Poll::Pending;
+            }
+            ReadAttempt::DirtyPending => {
+                trace!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, dirty");
                 return Poll::Pending;
             }
             ReadAttempt::Paused => {
@@ -281,10 +408,10 @@ impl AsyncRead for FileStream {
                     "torrent paused or session restarted",
                 )));
             }
-            ReadAttempt::Evicted(err) => Err(err),
-            ReadAttempt::Done => Ok(()),
-            ReadAttempt::NeedDiskRead => {
-                let buf = &mut tbuf.initialize_unfilled()[..bytes_to_read];
+            ReadAttempt::Evicted(err) => (bytes_to_read, Err(err)),
+            ReadAttempt::Done(n) => (n, Ok(())),
+            ReadAttempt::NeedDiskRead(n) => {
+                let buf = &mut tbuf.initialize_unfilled()[..n];
                 let disk_res = poll_try_io!(self.torrent.with_storage_and_file(
                     self.file_id,
                     |files, _fi| {
@@ -296,7 +423,7 @@ impl AsyncRead for FileStream {
                     &self.metadata,
                 ));
                 poll_try_io!(disk_res);
-                Ok(())
+                (n, Ok(()))
             }
         };
 
@@ -310,7 +437,7 @@ impl AsyncRead for FileStream {
                 );
                 let _ = self.torrent.evict_pieces(&[current.id]);
                 self.streams
-                    .register_waker(self.stream_id, cx.waker().clone());
+                    .register_waker(self.stream_id, cx.waker().clone(), false);
                 self.torrent.wake_downloaders();
                 return Poll::Pending;
             }
@@ -318,15 +445,15 @@ impl AsyncRead for FileStream {
         }
 
         trace!(
-            buflen = bytes_to_read,
+            buflen = read_len,
             stream_id = self.stream_id,
             file_id = self.file_id,
             read_time = ?start.elapsed(),
             "will write bytes"
         );
 
-        self.as_mut().advance(bytes_to_read as u64);
-        tbuf.advance(bytes_to_read);
+        self.as_mut().advance(read_len as u64);
+        tbuf.advance(read_len);
 
         Poll::Ready(Ok(()))
     }
@@ -472,6 +599,18 @@ impl ManagedTorrent {
         lookahead_bytes: u64,
         max_end: Option<u64>,
     ) -> anyhow::Result<FileStream> {
+        self.stream_with_options(file_id, start_pos, lookahead_bytes, max_end, false)
+            .await
+    }
+
+    pub async fn stream_with_options(
+        self: Arc<Self>,
+        file_id: usize,
+        start_pos: u64,
+        lookahead_bytes: u64,
+        max_end: Option<u64>,
+        allow_dirty: bool,
+    ) -> anyhow::Result<FileStream> {
         // Streams need live or paused state, so wait out the initial check
         // of existing data instead of failing while it runs.
         self.wait_until_initialized().await?;
@@ -504,6 +643,7 @@ impl ManagedTorrent {
             position: clamped_start,
             lookahead_bytes: eff_lookahead,
             max_end,
+            allow_dirty,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -517,6 +657,8 @@ impl ManagedTorrent {
                 position: clamped_start,
                 lookahead_bytes: eff_lookahead,
                 max_end,
+                allow_dirty,
+                waiting_dirty: false,
                 waker: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
@@ -562,7 +704,9 @@ impl FileStream {
             .is_some_and(|m| new_pos >= m.min(self.file_len));
         self.position = new_pos;
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
-            entry.value_mut().position = new_pos;
+            let vm = entry.value_mut();
+            vm.position = new_pos;
+            self.streams.clear_waiting_dirty(vm);
         }
         if crossed_piece || hit_bound {
             self.torrent.notify_storage_stream_event(
@@ -577,7 +721,9 @@ impl FileStream {
     fn set_position(&mut self, new_pos: u64) {
         self.position = new_pos;
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
-            entry.value_mut().position = new_pos;
+            let vm = entry.value_mut();
+            vm.position = new_pos;
+            self.streams.clear_waiting_dirty(vm);
         }
         self.torrent.notify_storage_stream_event(
             self.stream_id,
@@ -616,6 +762,8 @@ mod tests {
                     position: pos_mb * 1024 * 1024,
                     lookahead_bytes: 16 * 1024 * 1024,
                     max_end: None,
+                    allow_dirty: false,
+                    waiting_dirty: false,
                     waker: None,
                 },
             );
@@ -629,5 +777,130 @@ mod tests {
                 .collect();
             assert_eq!(first_three, vec![100, 50, 0]);
         }
+    }
+
+    #[test]
+    fn head_chunk_offset_ignores_non_dirty_and_picks_newest_dirty() {
+        let total_len = 64 * 1024 * 1024u64;
+        let lengths = Lengths::new(total_len, 4 * 1024 * 1024).expect("lengths");
+        let streams = TorrentStreams::default();
+
+        // Stream 10: allow_dirty = true at piece 2, chunk 3
+        streams.streams.insert(
+            10,
+            StreamState {
+                file_id: 0,
+                file_len: total_len,
+                file_abs_offset: 0,
+                position: 2 * 4 * 1024 * 1024 + 3 * 16 * 1024 + 500,
+                lookahead_bytes: 16 * 1024 * 1024,
+                max_end: None,
+                allow_dirty: true,
+                waiting_dirty: false,
+                waker: None,
+            },
+        );
+        // Stream 20: allow_dirty = false (higher id, must be ignored)
+        streams.streams.insert(
+            20,
+            StreamState {
+                file_id: 0,
+                file_len: total_len,
+                file_abs_offset: 0,
+                position: 5 * 4 * 1024 * 1024 + 7 * 16 * 1024,
+                lookahead_bytes: 16 * 1024 * 1024,
+                max_end: None,
+                allow_dirty: false,
+                waiting_dirty: false,
+                waker: None,
+            },
+        );
+
+        let (p, c) = streams.head_chunk_offset(&lengths).expect("head chunk");
+        assert_eq!(p.get(), 2);
+        assert_eq!(c, 3);
+
+        // Stream 30: allow_dirty = true (highest id, overrides stream 10)
+        streams.streams.insert(
+            30,
+            StreamState {
+                file_id: 0,
+                file_len: total_len,
+                file_abs_offset: 0,
+                position: 4 * 4 * 1024 * 1024 + 9 * 16 * 1024,
+                lookahead_bytes: 16 * 1024 * 1024,
+                max_end: None,
+                allow_dirty: true,
+                waiting_dirty: false,
+                waker: None,
+            },
+        );
+        let (p2, c2) = streams.head_chunk_offset(&lengths).expect("head chunk 2");
+        assert_eq!(p2.get(), 4);
+        assert_eq!(c2, 9);
+
+        // Only non-dirty streams -> None
+        streams.drop_stream(10);
+        streams.drop_stream(30);
+        assert!(streams.head_chunk_offset(&lengths).is_none());
+    }
+
+    #[test]
+    fn dirty_waiters_idempotent_across_repoll_wake_seek_drop() {
+        let total_len = 8 * 1024 * 1024u64;
+        let lengths = Lengths::new(total_len, 4 * 1024 * 1024).expect("lengths");
+        let streams = TorrentStreams::default();
+        let waker = std::task::Waker::noop();
+
+        streams.streams.insert(
+            1,
+            StreamState {
+                file_id: 0,
+                file_len: total_len,
+                file_abs_offset: 0,
+                position: 0,
+                lookahead_bytes: 4 * 1024 * 1024,
+                max_end: None,
+                allow_dirty: true,
+                waiting_dirty: false,
+                waker: None,
+            },
+        );
+
+        // Repolling dirty waker multiple times must increment dirty_waiters only once.
+        streams.register_waker(1, waker.clone(), true);
+        streams.register_waker(1, waker.clone(), true);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
+        assert!(streams.has_dirty_waiters());
+
+        // wake_streams_on_chunk_downloaded resets waiting_dirty -> 0.
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        streams.wake_streams_on_chunk_downloaded(p0, 0, 16 * 1024, &lengths);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
+        assert!(!streams.has_dirty_waiters());
+
+        // Re-register dirty, then wake_streams_on_piece_completed -> 0.
+        streams.register_waker(1, waker.clone(), true);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
+        streams.wake_streams_on_piece_completed(p0, &lengths);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
+
+        // Re-register dirty, then register_waker(..., false) -> 0.
+        streams.register_waker(1, waker.clone(), true);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
+        streams.register_waker(1, waker.clone(), false);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
+
+        // Re-register dirty, then wake_all -> 0.
+        streams.register_waker(1, waker.clone(), true);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
+        streams.wake_all();
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
+
+        // Re-register dirty, then drop_stream -> 0.
+        streams.register_waker(1, waker.clone(), true);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
+        streams.drop_stream(1);
+        assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
     }
 }

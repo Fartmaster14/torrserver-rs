@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
+};
 use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
 
@@ -265,6 +268,34 @@ impl ChunkTracker {
             .get(start + chunk.chunk_index as usize)
             .map(|b| *b)
             .unwrap_or(false)
+    }
+
+    pub fn contiguous_downloaded_bytes(
+        &self,
+        piece_id: ValidPieceIndex,
+        piece_offset: u32,
+    ) -> usize {
+        let piece_len = self.lengths.piece_length(piece_id);
+        if piece_offset >= piece_len {
+            return 0;
+        }
+        if self.is_piece_have(piece_id) {
+            return (piece_len - piece_offset) as usize;
+        }
+        let start_chunk = (piece_offset / CHUNK_SIZE) as usize;
+        let Some(piece_chunks) = self.chunk_status.get(self.lengths.chunk_range(piece_id)) else {
+            return 0;
+        };
+        let Some(tail) = piece_chunks.get(start_chunk..) else {
+            return 0;
+        };
+        let ones = tail.leading_ones();
+        if ones == 0 {
+            return 0;
+        }
+        ones.saturating_mul(CHUNK_SIZE as usize)
+            .saturating_sub((piece_offset % CHUNK_SIZE) as usize)
+            .min((piece_len - piece_offset) as usize)
     }
 
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
@@ -762,6 +793,74 @@ mod tests {
         assert!(
             !ct.queue_pieces[0],
             "a piece we have is still queued, so a second peer will download it again"
+        );
+    }
+
+    #[test]
+    fn test_contiguous_downloaded_bytes() {
+        use super::Piece;
+        // 2 pieces: piece 0 is 4 chunks (64 KiB), piece 1 is 2 chunks + 123 B (short last chunk).
+        let piece_len = CHUNK_SIZE * 4;
+        let last_piece_len = CHUNK_SIZE * 2 + 123;
+        let total_len = piece_len as u64 + last_piece_len as u64;
+        let l = Lengths::new(total_len, piece_len).unwrap();
+        let files = vec![FileInfo {
+            relative_filename: "0".into(),
+            offset_in_torrent: 0,
+            piece_range: 0..2,
+            len: total_len,
+            attrs: Default::default(),
+        }];
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.get_mut(0..2).unwrap().fill(true);
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        let p0 = l.validate_piece_index(0).unwrap();
+        let p1 = l.validate_piece_index(1).unwrap();
+        let buf = [0u8; CHUNK_SIZE as usize];
+
+        // 1. Empty + unaligned offset -> 0; out-of-bounds offset -> 0.
+        assert_eq!(ct.contiguous_downloaded_bytes(p0, 0), 0);
+        assert_eq!(ct.contiguous_downloaded_bytes(p0, 123), 0);
+        assert_eq!(ct.contiguous_downloaded_bytes(p0, piece_len), 0);
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, last_piece_len), 0);
+
+        // 2. Chunks 0 and 1 downloaded, with unaligned offset.
+        ct.mark_chunk_downloaded(&Piece::from_data(0, 0, &buf));
+        ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE, &buf));
+        assert_eq!(ct.contiguous_downloaded_bytes(p0, 0), (CHUNK_SIZE * 2) as usize);
+        assert_eq!(
+            ct.contiguous_downloaded_bytes(p0, 500),
+            (CHUNK_SIZE * 2 - 500) as usize
+        );
+        assert_eq!(
+            ct.contiguous_downloaded_bytes(p0, CHUNK_SIZE + 100),
+            (CHUNK_SIZE - 100) as usize
+        );
+
+        // 3. Gap at chunk 1 on p1 (download chunk 0 and chunk 2, skipping chunk 1).
+        ct.mark_chunk_downloaded(&Piece::from_data(1, 0, &buf));
+        ct.mark_chunk_downloaded(&Piece::from_data(1, CHUNK_SIZE * 2, &buf[..123]));
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, 0), CHUNK_SIZE as usize);
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, CHUNK_SIZE), 0);
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, CHUNK_SIZE * 2), 123);
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, CHUNK_SIZE * 2 + 23), 100);
+
+        // 4. Short last chunk when contiguous from 0 (fill gap at chunk 1).
+        ct.mark_chunk_downloaded(&Piece::from_data(1, CHUNK_SIZE, &buf));
+        assert_eq!(ct.contiguous_downloaded_bytes(p1, 0), last_piece_len as usize);
+        assert_eq!(
+            ct.contiguous_downloaded_bytes(p1, 1000),
+            (last_piece_len - 1000) as usize
+        );
+
+        // 5. `have` piece returns full remaining piece length even without chunk bits.
+        ct.mark_piece_downloaded(p0);
+        assert_eq!(ct.contiguous_downloaded_bytes(p0, 0), piece_len as usize);
+        assert_eq!(
+            ct.contiguous_downloaded_bytes(p0, 777),
+            (piece_len - 777) as usize
         );
     }
 }

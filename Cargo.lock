@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "torrserver-android"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -4767,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "torrserver-rs"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "axum",

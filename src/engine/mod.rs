@@ -2609,7 +2609,8 @@ impl TorrEngine {
         hash: &str,
         ts_file_id: i32,
     ) -> anyhow::Result<(FileStream, MappedTorrentFile, i64)> {
-        self.open_stream_range(hash, ts_file_id, 0, None).await
+        self.open_stream_inner(hash, ts_file_id, 0, None, false)
+            .await
     }
 
     /// Opens a stream anchored at `start_pos` with bounded lookahead for closed `Range` requests.
@@ -2619,6 +2620,19 @@ impl TorrEngine {
         ts_file_id: i32,
         start_pos: u64,
         explicit_end: Option<u64>,
+    ) -> anyhow::Result<(FileStream, MappedTorrentFile, i64)> {
+        let allow_dirty = self.inner.settings.read().responsive_mode;
+        self.open_stream_inner(hash, ts_file_id, start_pos, explicit_end, allow_dirty)
+            .await
+    }
+
+    async fn open_stream_inner(
+        &self,
+        hash: &str,
+        ts_file_id: i32,
+        start_pos: u64,
+        explicit_end: Option<u64>,
+        allow_dirty: bool,
     ) -> anyhow::Result<(FileStream, MappedTorrentFile, i64)> {
         let key = hash.to_ascii_lowercase();
         let timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
@@ -2677,7 +2691,7 @@ impl TorrEngine {
             _ => full_lookahead,
         };
         let stream = handle
-            .stream_with_lookahead_at(mapped.rqbit_id, start_pos, lookahead)
+            .stream_with_options(mapped.rqbit_id, start_pos, lookahead, None, allow_dirty)
             .await?;
         Ok((stream, mapped, timestamp))
     }
@@ -7074,6 +7088,224 @@ mod tests {
             "dropped torrent must remain dormant after stale get_or_wake_status"
         );
 
+        engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dirty_prefix_serves_before_sha1_while_non_dirty_waits() {
+        crate::init_crypto_provider();
+        use sha1::{Digest, Sha1};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let piece_len = 64 * 1024usize; // 4 * 16 KiB chunks per piece
+        let total_len = piece_len * 2;
+        let mut payload = vec![0u8; total_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 17 + 5) & 0xFF) as u8;
+        }
+        let mut pieces_sha1 = Vec::new();
+        for chunk in payload.chunks(piece_len) {
+            pieces_sha1.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut info = Vec::new();
+        info.extend_from_slice(format!("6:lengthi{total_len}e").as_bytes());
+        info.extend_from_slice(b"4:name13:DirtyTest.bin");
+        info.extend_from_slice(format!("12:piece lengthi{piece_len}e").as_bytes());
+        info.extend_from_slice(format!("6:pieces{}:", pieces_sha1.len()).as_bytes());
+        info.extend_from_slice(&pieces_sha1);
+        let mut info_dict = b"d".to_vec();
+        info_dict.extend_from_slice(&info);
+        info_dict.push(b'e');
+        let info_hash_bytes: [u8; 20] = Sha1::digest(&info_dict).into();
+        let mut raw_torrent = Vec::new();
+        raw_torrent.extend_from_slice(b"d4:info");
+        raw_torrent.extend_from_slice(&info_dict);
+        raw_torrent.push(b'e');
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind seeder");
+        let seeder_addr = listener.local_addr().expect("seeder addr");
+        let seeder_data = Arc::new(payload.clone());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let seeder_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = sock.set_nodelay(true);
+                let data = seeder_data.clone();
+                let mut rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut hs = [0u8; 68];
+                    if sock.read_exact(&mut hs).await.is_err() {
+                        return;
+                    }
+                    let mut reply = [0u8; 68];
+                    reply[0] = 19;
+                    reply[1..20].copy_from_slice(b"BitTorrent protocol");
+                    reply[28..48].copy_from_slice(&info_hash_bytes);
+                    reply[48..68].copy_from_slice(b"-RS0001-000000000002");
+                    if sock.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    // Bitfield (2 pieces -> 1 byte 0xC0) + Unchoke
+                    let init = [
+                        0, 0, 0, 2, 5, 0xC0, // bitfield
+                        0, 0, 0, 1, 1, // unchoke
+                    ];
+                    if sock.write_all(&init).await.is_err() {
+                        return;
+                    }
+                    let mut held: Vec<(u32, u32, u32)> = Vec::new();
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if sock.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let msg_len = u32::from_be_bytes(len_buf) as usize;
+                        if msg_len == 0 {
+                            continue;
+                        }
+                        let mut msg = vec![0u8; msg_len];
+                        if sock.read_exact(&mut msg).await.is_err() {
+                            break;
+                        }
+                        if msg[0] == 6 && msg.len() == 13 {
+                            let idx = u32::from_be_bytes(msg[1..5].try_into().unwrap());
+                            let begin = u32::from_be_bytes(msg[5..9].try_into().unwrap());
+                            let len = u32::from_be_bytes(msg[9..13].try_into().unwrap());
+                            if idx == 0 && begin > 0 && !*rx.borrow() {
+                                held.push((idx, begin, len));
+                                // Spawn or wait only once released? Wait inline on channel if all 3 held,
+                                // or check whenever a message arrives.
+                                if held.len() >= 3 {
+                                    let _ = rx.wait_for(|&v| v).await;
+                                    for (hi, hb, hl) in held.drain(..) {
+                                        let off = hi as usize * piece_len + hb as usize;
+                                        let mut frame = Vec::with_capacity(13 + hl as usize);
+                                        frame.extend_from_slice(&(9 + hl).to_be_bytes());
+                                        frame.push(7);
+                                        frame.extend_from_slice(&hi.to_be_bytes());
+                                        frame.extend_from_slice(&hb.to_be_bytes());
+                                        frame.extend_from_slice(&data[off..off + hl as usize]);
+                                        if sock.write_all(&frame).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let off = idx as usize * piece_len + begin as usize;
+                            let mut frame = Vec::with_capacity(13 + len as usize);
+                            frame.extend_from_slice(&(9 + len).to_be_bytes());
+                            frame.push(7);
+                            frame.extend_from_slice(&idx.to_be_bytes());
+                            frame.extend_from_slice(&begin.to_be_bytes());
+                            frame.extend_from_slice(&data[off..off + len as usize]);
+                            if sock.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let settings = BTSets {
+            responsive_mode: true,
+            disable_dht: true,
+            disable_upnp: true,
+            enable_dlna: false,
+            peers_listen_port: 0,
+            ..Default::default()
+        };
+
+        let engine = TorrEngine::new_isolated_for_tests(cfg, db, Arc::new(RwLock::new(settings)))
+            .expect("engine");
+
+        let added = engine
+            .add_torrent_bytes(Bytes::from(raw_torrent), "DirtyTest", "", "", "", true)
+            .await
+            .expect("add torrent");
+        let hash = added.hash.clone();
+
+        let (mut dirty_stream, _, _) = engine
+            .open_stream_range(&hash, 1, 0, None)
+            .await
+            .expect("open dirty stream");
+        let (mut clean_stream, _, _) = engine
+            .open_stream_with_info(&hash, 1)
+            .await
+            .expect("open non-dirty stream");
+
+        let handle = {
+            let e = engine.inner.torrents.get(&hash).unwrap();
+            e.value().read().handle.clone().unwrap()
+        };
+        assert!(handle.add_peer_addr(seeder_addr), "add peer");
+
+        // Dirty stream must read the first 16 KiB chunk BEFORE SHA-1 completes.
+        let mut dirty_buf = vec![0u8; 16 * 1024];
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dirty_stream.read_exact(&mut dirty_buf),
+        )
+        .await
+        .expect("dirty prefix read timeout")
+        .expect("dirty prefix read");
+        assert_eq!(&dirty_buf[..], &payload[..16 * 1024]);
+
+        // Non-dirty stream (open_stream_with_info) must still wait for SHA-1 while chunks 1..3 are held.
+        let mut clean_buf = vec![0u8; 16 * 1024];
+        let clean_pending = tokio::time::timeout(
+            Duration::from_millis(200),
+            clean_stream.read_exact(&mut clean_buf),
+        )
+        .await;
+        assert!(
+            clean_pending.is_err(),
+            "allow_dirty=false stream must wait for SHA-1 before serving chunk 0"
+        );
+
+        // Release remaining chunks of piece 0 -> SHA-1 completes -> non-dirty stream serves!
+        let _ = release_tx.send(true);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            clean_stream.read_exact(&mut clean_buf),
+        )
+        .await
+        .expect("clean read timeout after release")
+        .expect("clean read");
+        assert_eq!(&clean_buf[..], &payload[..16 * 1024]);
+
+        drop(dirty_stream);
+        drop(clean_stream);
+        seeder_task.abort();
         engine.stop().await;
     }
 }
