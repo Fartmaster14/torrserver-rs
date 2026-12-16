@@ -73,6 +73,30 @@ struct BenchArgs {
     /// Output Markdown report path.
     #[arg(long, default_value = "BENCHMARK_RESULTS.md")]
     out_md: PathBuf,
+
+    /// Run the deterministic multi-peer swarm suite instead of synthetic+real-magnet suites.
+    #[arg(long, default_value_t = false)]
+    swarm: bool,
+
+    /// Seed for swarm composition (identical swarm for every binary).
+    #[arg(long, default_value_t = 42)]
+    swarm_seed: u64,
+
+    /// Swarm iterations per binary (both cache profiles per iteration).
+    #[arg(long, default_value_t = 2)]
+    swarm_iterations: usize,
+
+    /// Paced-playback segment duration in seconds (phase B).
+    #[arg(long, default_value_t = 30)]
+    swarm_playback_secs: u64,
+
+    /// Optional third binary for a 3-way swarm comparison.
+    #[arg(long)]
+    third_bin: Option<PathBuf>,
+
+    /// Display label for the optional third binary.
+    #[arg(long, default_value = "Rust-B")]
+    third_label: String,
 }
 
 struct TempWorkspace {
@@ -295,13 +319,22 @@ fn create_synthetic_torrent_bundle(
     size_bytes: usize,
     announce_url: &str,
 ) -> (Bytes, [u8; 20], usize) {
-    let mut piece_buf = vec![0u8; SYNTH_PIECE_LEN];
-    let num_pieces = size_bytes.div_ceil(SYNTH_PIECE_LEN);
+    create_torrent_bundle_plen(file_name, size_bytes, announce_url, SYNTH_PIECE_LEN)
+}
+
+fn create_torrent_bundle_plen(
+    file_name: &str,
+    size_bytes: usize,
+    announce_url: &str,
+    piece_len: usize,
+) -> (Bytes, [u8; 20], usize) {
+    let mut piece_buf = vec![0u8; piece_len];
+    let num_pieces = size_bytes.div_ceil(piece_len);
     let mut pieces_sha1 = Vec::with_capacity(num_pieces * 20);
 
     let mut offset = 0usize;
     while offset < size_bytes {
-        let take = (size_bytes - offset).min(SYNTH_PIECE_LEN);
+        let take = (size_bytes - offset).min(piece_len);
         let slice = &mut piece_buf[..take];
         deterministic_pattern_chunk(offset, slice);
         pieces_sha1.extend_from_slice(&Sha1::digest(slice));
@@ -313,7 +346,7 @@ fn create_synthetic_torrent_bundle(
     info.push(b'd');
     info.extend_from_slice(format!("6:lengthi{size_bytes}e").as_bytes());
     info.extend_from_slice(format!("4:name{}:{file_name}", file_name.len()).as_bytes());
-    info.extend_from_slice(format!("12:piece lengthi{SYNTH_PIECE_LEN}e").as_bytes());
+    info.extend_from_slice(format!("12:piece lengthi{piece_len}e").as_bytes());
     info.extend_from_slice(format!("6:pieces{}:", pieces_sha1.len()).as_bytes());
     info.extend_from_slice(&pieces_sha1);
     info.push(b'e');
@@ -854,6 +887,7 @@ async fn stream_range_and_measure(
     let t0 = Instant::now();
     let mut resp = client
         .get(url)
+        .timeout(Duration::from_secs(300))
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
         .send()
         .await
@@ -1250,6 +1284,895 @@ async fn bench_real_magnet(
     }
 }
 
+// ===================== Deterministic swarm suite (--swarm) =====================
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next_u64() % (hi - lo + 1)
+    }
+}
+
+#[derive(Clone)]
+struct PeerProfile {
+    have: Vec<bool>,
+    bw_cap_bps: u64,
+    rtt_ms: u32,
+    choke_delay: Duration,
+    never_unchoke: bool,
+    die_after: Option<Duration>,
+    join_delay: Duration,
+    dead: bool,
+    fast_seed: bool,
+}
+
+fn build_swarm_profiles(seed: u64, num_pieces: usize) -> Vec<PeerProfile> {
+    let mut rng = XorShift(seed | 1);
+    let full = vec![true; num_pieces];
+    let mut profiles: Vec<PeerProfile> = Vec::new();
+    let mbit = |mb: u64| mb * 1024 * 1024 / 8;
+
+    // 6 fast seeders
+    for base_cap in [200u64, 150, 100, 80, 60, 50] {
+        let jitter = rng.range(85, 115);
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: mbit(base_cap * jitter / 100),
+            rtt_ms: rng.range(5, 20) as u32,
+            choke_delay: Duration::from_millis(rng.range(0, 3000)),
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: false,
+            fast_seed: true,
+        });
+    }
+    // 4 mid seeders
+    for base_cap in [25u64, 20, 15, 10] {
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: mbit(base_cap),
+            rtt_ms: rng.range(30, 80) as u32,
+            choke_delay: Duration::from_millis(rng.range(0, 3000)),
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: false,
+            fast_seed: false,
+        });
+    }
+    // 18 partial leechers: contiguous 30-70% ranges
+    for _ in 0..18 {
+        let span_pct = rng.range(30, 70) as usize;
+        let span = (num_pieces * span_pct / 100).max(1);
+        let start = rng.range(0, (num_pieces - span) as u64) as usize;
+        let mut have = vec![false; num_pieces];
+        for slot in have.iter_mut().skip(start).take(span) {
+            *slot = true;
+        }
+        profiles.push(PeerProfile {
+            have,
+            bw_cap_bps: mbit(rng.range(5, 50)),
+            rtt_ms: rng.range(10, 100) as u32,
+            choke_delay: Duration::from_millis(rng.range(0, 5000)),
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: false,
+            fast_seed: false,
+        });
+    }
+    // 4 slow-drip seeders (stall-rotation bait)
+    for cap in [mbit(1) / 2, mbit(1), mbit(3) / 2, mbit(2)] {
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: cap,
+            rtt_ms: rng.range(100, 200) as u32,
+            choke_delay: Duration::ZERO,
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: false,
+            fast_seed: false,
+        });
+    }
+    // 4 dead peers (accept, then vanish)
+    for _ in 0..4 {
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: 0,
+            rtt_ms: 0,
+            choke_delay: Duration::ZERO,
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: true,
+            fast_seed: false,
+        });
+    }
+    // 2 never-unchoke full seeders
+    for _ in 0..2 {
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: mbit(100),
+            rtt_ms: 20,
+            choke_delay: Duration::ZERO,
+            never_unchoke: true,
+            die_after: None,
+            join_delay: Duration::ZERO,
+            dead: false,
+            fast_seed: false,
+        });
+    }
+    // 2 late joiners
+    for _ in 0..2 {
+        profiles.push(PeerProfile {
+            have: full.clone(),
+            bw_cap_bps: mbit(100),
+            rtt_ms: 20,
+            choke_delay: Duration::ZERO,
+            never_unchoke: false,
+            die_after: None,
+            join_delay: Duration::from_secs(20),
+            dead: false,
+            fast_seed: false,
+        });
+    }
+    profiles
+}
+
+async fn serve_swarm_connection(
+    mut stream: TcpStream,
+    info_hash: [u8; 20],
+    num_pieces: usize,
+    size_bytes: usize,
+    piece_len: usize,
+    profile: PeerProfile,
+    outbound_initiator: bool,
+    peer_idx: usize,
+) {
+    let _ = stream.set_nodelay(true);
+    if profile.dead {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return;
+    }
+    let mut our_hs = [0u8; 68];
+    our_hs[0] = 19;
+    our_hs[1..20].copy_from_slice(b"BitTorrent protocol");
+    our_hs[28..48].copy_from_slice(&info_hash);
+    our_hs[48..68].copy_from_slice(b"-TS0100-swarmseeder1");
+    // Unique peer_id per swarm peer (servers dedup live peers by peer_id).
+    our_hs[66] = (peer_idx >> 8) as u8;
+    our_hs[67] = peer_idx as u8;
+    let mut peer_hs = [0u8; 68];
+    if outbound_initiator {
+        // Proactive dial (same trick as the synthetic suite): write our plain
+        // handshake first so anacrolix accepts an unencrypted peer immediately.
+        if stream.write_all(&our_hs).await.is_err() {
+            return;
+        }
+        if stream.read_exact(&mut peer_hs).await.is_err() {
+            return;
+        }
+    } else if stream.read_exact(&mut peer_hs).await.is_err() {
+        return;
+    } else if stream.write_all(&our_hs).await.is_err() {
+        return;
+    }
+    if &peer_hs[1..20] != b"BitTorrent protocol" || peer_hs[28..48] != info_hash {
+        return;
+    }
+
+    let conn_start = Instant::now();
+    let mut have = profile.have.clone();
+
+    // Bitfield from profile
+    let bf_len = num_pieces.div_ceil(8);
+    let mut bf_msg = vec![0u8; 5 + bf_len];
+    bf_msg[0..4].copy_from_slice(&((1 + bf_len) as u32).to_be_bytes());
+    bf_msg[4] = 5;
+    for (i, h) in have.iter().enumerate() {
+        if *h {
+            bf_msg[5 + i / 8] |= 1 << (7 - (i % 8));
+        }
+    }
+    if stream.write_all(&bf_msg).await.is_err() {
+        return;
+    }
+
+    let mut choked = profile.choke_delay > Duration::ZERO || profile.never_unchoke;
+    let choke_msg: [u8; 5] = if choked {
+        [0, 0, 0, 1, 0]
+    } else {
+        [0, 0, 0, 1, 1]
+    };
+    if stream.write_all(&choke_msg).await.is_err() {
+        return;
+    }
+
+    let mut interested_at: Option<Instant> = None;
+    let mut pending: VecDeque<(usize, usize, usize)> = VecDeque::new();
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut tmp = [0u8; 8192];
+    let mut sent_payload: u64 = 0;
+    let mut idle = true;
+
+    loop {
+        if let Some(die) = profile.die_after
+            && conn_start.elapsed() >= die
+        {
+            return;
+        }
+        if choked
+            && !profile.never_unchoke
+            && let Some(t) = interested_at
+            && t.elapsed() >= profile.choke_delay
+        {
+            if stream.write_all(&[0, 0, 0, 1, 1]).await.is_err() {
+                return;
+            }
+            choked = false;
+        }
+
+        loop {
+            match stream.try_read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            }
+        }
+
+        let mut consumed = 0usize;
+        while rx_buf.len().saturating_sub(consumed) >= 4 {
+            let msg_len = u32::from_be_bytes([
+                rx_buf[consumed],
+                rx_buf[consumed + 1],
+                rx_buf[consumed + 2],
+                rx_buf[consumed + 3],
+            ]) as usize;
+            if msg_len > 2 * 1024 * 1024 {
+                return;
+            }
+            if rx_buf.len() - consumed < 4 + msg_len {
+                break;
+            }
+            if msg_len >= 1 {
+                let msg = &rx_buf[consumed + 4..consumed + 4 + msg_len];
+                match msg[0] {
+                    2 => {
+                        if interested_at.is_none() {
+                            interested_at = Some(Instant::now());
+                        }
+                    }
+                    6 if msg.len() >= 13 => {
+                        let piece_idx =
+                            u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize;
+                        let begin = u32::from_be_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
+                        let req_len =
+                            u32::from_be_bytes([msg[9], msg[10], msg[11], msg[12]]) as usize;
+                        pending.push_back((piece_idx, begin, req_len));
+                    }
+                    8 if msg.len() >= 13 => {
+                        let piece_idx =
+                            u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize;
+                        let begin = u32::from_be_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
+                        let req_len =
+                            u32::from_be_bytes([msg[9], msg[10], msg[11], msg[12]]) as usize;
+                        pending
+                            .retain(|&(p, b, l)| !(p == piece_idx && b == begin && l == req_len));
+                    }
+                    4 if msg.len() >= 5 => {
+                        let piece_idx =
+                            u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize;
+                        if piece_idx < have.len() {
+                            have[piece_idx] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            consumed += 4 + msg_len;
+        }
+        if consumed > 0 {
+            rx_buf.drain(..consumed);
+        }
+
+        let mut served = false;
+        if !choked && let Some((piece_idx, begin, req_len)) = pending.pop_front() {
+            served = true;
+            if piece_idx < have.len() && have[piece_idx] {
+                let abs_off = piece_idx.saturating_mul(piece_len).saturating_add(begin);
+                if abs_off.saturating_add(req_len) <= size_bytes && req_len <= 256 * 1024 {
+                    if idle && profile.rtt_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(profile.rtt_ms as u64)).await;
+                    }
+                    idle = false;
+                    if profile.bw_cap_bps > 0 {
+                        let target = conn_start
+                            + Duration::from_secs_f64(
+                                sent_payload as f64 / profile.bw_cap_bps as f64,
+                            );
+                        let now = Instant::now();
+                        if target > now {
+                            tokio::time::sleep(target - now).await;
+                        }
+                    }
+                    let frame_len = (9 + req_len) as u32;
+                    let mut frame = vec![0u8; 13 + req_len];
+                    frame[0..4].copy_from_slice(&frame_len.to_be_bytes());
+                    frame[4] = 7;
+                    frame[5..9].copy_from_slice(&(piece_idx as u32).to_be_bytes());
+                    frame[9..13].copy_from_slice(&(begin as u32).to_be_bytes());
+                    deterministic_pattern_chunk(abs_off, &mut frame[13..]);
+                    if stream.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    sent_payload += (req_len + 9) as u64;
+                }
+            }
+        }
+        if !served {
+            idle = true;
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    }
+}
+
+struct SwarmCtx {
+    torrent_bytes: Bytes,
+    info_hash: [u8; 20],
+    size_bytes: usize,
+    piece_len: usize,
+    profiles: Vec<PeerProfile>,
+    // (profile index is fast_seed) abort handles of live dial tasks, for churn phase
+    dial_handles: Arc<std::sync::Mutex<Vec<(usize, tokio::task::AbortHandle)>>>,
+}
+
+impl SwarmCtx {
+    /// Proactively dial the server's BT port from every swarm peer (plain BEP-3
+    /// handshake written first, the same trick the synthetic suite uses so
+    /// anacrolix accepts unencrypted peers). Returns handles to stop dialing.
+    fn dial_all(&self, bt_port: u16) -> Vec<tokio::task::AbortHandle> {
+        let mut handles = Vec::with_capacity(self.profiles.len());
+        for (idx, profile) in self.profiles.iter().enumerate() {
+            let profile = profile.clone();
+            let info_hash = self.info_hash;
+            let size_bytes = self.size_bytes;
+            let piece_len = self.piece_len;
+            let num_pieces = size_bytes.div_ceil(piece_len);
+            let dial_handles = Arc::clone(&self.dial_handles);
+            let join_delay = profile.join_delay;
+            let h = tokio::spawn(async move {
+                if join_delay > Duration::ZERO {
+                    tokio::time::sleep(join_delay).await;
+                }
+                // Reconnect loop: when the server drops us (stall rotation, slot
+                // pressure), come back like a real peer would.
+                loop {
+                    let mut connected = false;
+                    for _ in 0..40 {
+                        if let Ok(stream) = TcpStream::connect(("127.0.0.1", bt_port)).await {
+                            connected = true;
+                            serve_swarm_connection(
+                                stream,
+                                info_hash,
+                                num_pieces,
+                                size_bytes,
+                                piece_len,
+                                profile.clone(),
+                                true,
+                                idx,
+                            )
+                            .await;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if profile.die_after.is_some() || !connected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+            let abort = h.abort_handle();
+            if let Ok(mut v) = dial_handles.lock() {
+                v.push((idx, abort.clone()));
+            }
+            handles.push(abort);
+        }
+        handles
+    }
+
+    fn kill_fastest_two(&self) {
+        let mut killed = 0usize;
+        if let Ok(v) = self.dial_handles.lock() {
+            for (idx, handle) in v.iter() {
+                if killed >= 2 {
+                    break;
+                }
+                if self.profiles[*idx].fast_seed {
+                    handle.abort();
+                    killed += 1;
+                }
+            }
+        }
+    }
+}
+
+async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
+    let size_bytes: usize = 4 * 1024 * 1024 * 1024;
+    let piece_len: usize = 4 * 1024 * 1024;
+    let num_pieces = size_bytes.div_ceil(piece_len);
+    let profiles = build_swarm_profiles(seed, num_pieces);
+
+    // Tracker with an empty peer list: discovery is deliberately bypassed (proactive
+    // dials in dial_all), because server->peer outgoing conns may use MSE which the
+    // fake peers do not implement. The torrent still carries a valid announce URL.
+    let tracker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tracker_port = tracker_listener.local_addr()?.port();
+    let tracker_app = Router::new()
+        .route("/announce", get(tracker_announce))
+        .with_state(TrackerState {
+            peer_compact: Vec::new(),
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(tracker_listener, tracker_app).await;
+    });
+    let announce_url = format!("http://127.0.0.1:{tracker_port}/announce");
+
+    let (torrent_bytes, info_hash, _) =
+        create_torrent_bundle_plen("bench_swarm.mkv", size_bytes, &announce_url, piece_len);
+
+    Ok(SwarmCtx {
+        torrent_bytes,
+        info_hash,
+        size_bytes,
+        piece_len,
+        profiles,
+        dial_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+    })
+}
+
+fn configure_swarm_settings_body(cache_bytes: i64, preload_pct: i64) -> Value {
+    json!({
+        "CacheSize": cache_bytes,
+        "ReaderReadAHead": 95,
+        "PreloadCache": preload_pct,
+        "UseDisk": false,
+        "RetrackersMode": 0,
+        "TorrentDisconnectTimeout": 30,
+        "EnableDebug": false,
+        "ResponsiveMode": true,
+        "DisableDHT": true,
+        "DisablePEX": true,
+        "EnableLPD": false,
+        "DisableUPNP": true,
+        "DisableUTP": false,
+        "DisableTCP": false,
+        "EnableIPv6": false,
+        "ConnectionsLimit": 25
+    })
+}
+
+async fn configure_swarm_settings(
+    client: &Client,
+    base_url: &str,
+    cache_bytes: i64,
+    preload_pct: i64,
+) -> anyhow::Result<()> {
+    let get_resp = client
+        .post(format!("{base_url}/settings"))
+        .json(&json!({ "action": "get" }))
+        .send()
+        .await
+        .context("POST /settings get")?;
+    if !get_resp.status().is_success() {
+        let code = get_resp.status();
+        let body = get_resp.text().await.unwrap_or_default();
+        bail!("POST /settings get failed ({code}): {body}");
+    }
+    let mut sets: Value = get_resp.json().await.context("parse /settings get JSON")?;
+    let obj = sets
+        .as_object_mut()
+        .context("/settings get did not return JSON object")?;
+    for (k, v) in configure_swarm_settings_body(cache_bytes, preload_pct)
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    {
+        obj.insert(k, v);
+    }
+    let resp = client
+        .post(format!("{base_url}/settings"))
+        .json(&json!({ "action": "set", "sets": sets }))
+        .send()
+        .await
+        .context("POST /settings set")?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("POST /settings set failed ({code}): {body}");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+struct PacedOutcome {
+    first_byte_ms: f64,
+    stalls: usize,
+    stall_max_ms: f64,
+    stall_total_ms: f64,
+    bytes_read: usize,
+    verified: bool,
+    recovery_ms: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn paced_playback(
+    client: &Client,
+    url: &str,
+    start_offset: usize,
+    rate_bps: f64,
+    budget: Duration,
+    kill_mark: Option<Arc<std::sync::Mutex<Option<Instant>>>>,
+) -> anyhow::Result<PacedOutcome> {
+    let t0 = Instant::now();
+    let mut resp = client
+        .get(url)
+        .timeout(budget + Duration::from_secs(180))
+        .header(reqwest::header::RANGE, format!("bytes={start_offset}-"))
+        .send()
+        .await
+        .with_context(|| format!("GET {url} paced playback"))?;
+    if !resp.status().is_success() {
+        bail!("paced playback failed with {}", resp.status());
+    }
+    let mut first_byte_ms: Option<f64> = None;
+    let mut prev_arrival = t0;
+    let mut prev_len = 0usize;
+    let mut read_total = 0usize;
+    let mut stalls = 0usize;
+    let mut stall_max_ms = 0.0f64;
+    let mut stall_total_ms = 0.0f64;
+    let mut verified = true;
+    let mut expected_buf: Vec<u8> = Vec::new();
+    let mut good_streak = 0usize;
+    let mut recovery_ms: Option<f64> = None;
+
+    loop {
+        let remaining = budget.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let chunk = match tokio::time::timeout(remaining, resp.chunk()).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(e).context("paced playback chunk read"),
+            Err(_) => break,
+        };
+        let now = Instant::now();
+        if first_byte_ms.is_none() {
+            first_byte_ms = Some(now.duration_since(t0).as_secs_f64() * 1000.0);
+        }
+        let excess_ms = if read_total == 0 {
+            0.0
+        } else {
+            let expected_gap = prev_len as f64 / rate_bps;
+            ((now.duration_since(prev_arrival).as_secs_f64() - expected_gap) * 1000.0).max(0.0)
+        };
+        if read_total > 0 && excess_ms > 300.0 {
+            stalls += 1;
+            stall_total_ms += excess_ms;
+            if excess_ms > stall_max_ms {
+                stall_max_ms = excess_ms;
+            }
+        }
+        if let Some(mark) = &kill_mark
+            && recovery_ms.is_none()
+            && let Ok(guard) = mark.lock()
+            && let Some(kt) = *guard
+        {
+            if excess_ms <= 300.0 {
+                good_streak += 1;
+                if good_streak >= 3 {
+                    recovery_ms = Some(now.duration_since(kt).as_secs_f64() * 1000.0);
+                }
+            } else {
+                good_streak = 0;
+            }
+        }
+        expected_buf.resize(chunk.len(), 0);
+        deterministic_pattern_chunk(start_offset + read_total, &mut expected_buf);
+        if chunk.as_ref() != expected_buf.as_slice() {
+            verified = false;
+        }
+        read_total += chunk.len();
+        prev_arrival = now;
+        prev_len = chunk.len();
+        let sched = t0 + Duration::from_secs_f64(read_total as f64 / rate_bps);
+        let now2 = Instant::now();
+        if sched > now2 {
+            tokio::time::sleep(sched - now2).await;
+        }
+    }
+
+    Ok(PacedOutcome {
+        first_byte_ms: first_byte_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0),
+        stalls,
+        stall_max_ms,
+        stall_total_ms,
+        bytes_read: read_total,
+        verified,
+        recovery_ms,
+    })
+}
+
+#[derive(Default, Clone)]
+struct SwarmIterReport {
+    cold_ttfb_ms: f64,
+    cold_4mib_ms: f64,
+    play_stalls: usize,
+    play_stall_max_ms: f64,
+    seek_ttfbs_ms: Vec<f64>,
+    seek_4mib_ms: Vec<f64>,
+    churn_recovery_ms: Option<f64>,
+    churn_stalls: usize,
+    peak_rss_mib: f64,
+    verified: bool,
+}
+
+#[derive(Default, Clone)]
+struct PreloadReport {
+    preload_ms: f64,
+    goal_bytes: u64,
+    ttfb0_ms: f64,
+    ttfb50_ms: f64,
+    verified: bool,
+}
+
+#[derive(Clone)]
+struct SwarmBinaryReport {
+    label: String,
+    version: String,
+    binary_bytes: u64,
+    startup_ms: f64,
+    tv_iters: Vec<SwarmIterReport>,
+    tv_preloads: Vec<PreloadReport>,
+    desktop_preloads: Vec<PreloadReport>,
+}
+
+async fn run_swarm_preload_phase(
+    client: &Client,
+    bin_path: &Path,
+    label: &str,
+    swarm: &SwarmCtx,
+    cache_bytes: i64,
+    preload_pct: i64,
+) -> anyhow::Result<PreloadReport> {
+    let ws = TempWorkspace::new(&format!("{label}-swarmpreload"))?;
+    let http_port = free_loopback_port()?;
+    let bt_port = free_loopback_port()?;
+    let (mut child, base_url, _, _) =
+        spawn_server(bin_path, &ws.path, http_port, bt_port, client).await?;
+    let result = async {
+        configure_swarm_settings(client, &base_url, cache_bytes, preload_pct).await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (hash, file_id) = upload_torrent(
+            client,
+            &base_url,
+            swarm.torrent_bytes.as_ref(),
+            "bench_swarm.mkv",
+        )
+        .await?;
+        let _dial_handles = swarm.dial_all(bt_port);
+        let stream_url =
+            format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
+        let preload_url =
+            format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&preload");
+        let t0 = Instant::now();
+        // Go preloads synchronously (response returns when done); Rust returns
+        // immediately and preloads in background. Accept any status/body.
+        let _ = tokio::time::timeout(Duration::from_secs(300), async {
+            if let Ok(resp) = client.get(&preload_url).send().await {
+                let _ = resp.bytes().await;
+            }
+        })
+        .await;
+        let mut goal_bytes: u64 = 0;
+        let mut complete = false;
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while Instant::now() < deadline {
+            if let Ok(resp) = client
+                .post(format!("{base_url}/torrents"))
+                .json(&json!({ "action": "get", "hash": hash }))
+                .send()
+                .await
+                && let Ok(v) = resp.json::<Value>().await
+            {
+                let size = v.get("preload_size").and_then(|x| x.as_u64()).unwrap_or(0);
+                let done = v
+                    .get("preloaded_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                if size > 0 {
+                    goal_bytes = size;
+                    if done >= size {
+                        complete = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !complete && goal_bytes == 0 {
+            bail!("preload never reported a goal size");
+        }
+        let preload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (ttfb0_ms, len0, ok0) =
+            stream_range_and_measure(client, &stream_url, 0, 256 * 1024 - 1, true).await?;
+        let half = swarm.size_bytes / 2;
+        let aligned_half = half - (half % swarm.piece_len);
+        let (ttfb50_ms, len50, ok50) = stream_range_and_measure(
+            client,
+            &stream_url,
+            aligned_half,
+            aligned_half + 256 * 1024 - 1,
+            true,
+        )
+        .await?;
+        Ok::<PreloadReport, anyhow::Error>(PreloadReport {
+            preload_ms,
+            goal_bytes,
+            ttfb0_ms,
+            ttfb50_ms,
+            verified: ok0 && ok50 && len0 == 256 * 1024 && len50 == 256 * 1024 && complete,
+        })
+    }
+    .await;
+    child.shutdown_and_wait();
+    result
+}
+
+async fn run_swarm_tv_iteration(
+    client: &Client,
+    bin_path: &Path,
+    label: &str,
+    swarm: &SwarmCtx,
+    playback_secs: u64,
+) -> anyhow::Result<SwarmIterReport> {
+    let ws = TempWorkspace::new(&format!("{label}-swarmtv"))?;
+    let http_port = free_loopback_port()?;
+    let bt_port = free_loopback_port()?;
+    let (mut child, base_url, _, _) =
+        spawn_server(bin_path, &ws.path, http_port, bt_port, client).await?;
+    let result = async {
+        configure_swarm_settings(client, &base_url, 64 * 1024 * 1024, 50).await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (hash, file_id) = upload_torrent(
+            client,
+            &base_url,
+            swarm.torrent_bytes.as_ref(),
+            "bench_swarm.mkv",
+        )
+        .await?;
+        let stream_url =
+            format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
+        let _dial_handles = swarm.dial_all(bt_port);
+        eprintln!("  [swarm-tv] upload done hash={hash}, dialed swarm peers");
+        let sampler = ProcessSampler::start(child.pid());
+
+        // Phase A: cold TTFB + first 4 MiB
+        let t_a = Instant::now();
+        let (cold_ttfb_ms, _len_a, ok_a) =
+            stream_range_and_measure(client, &stream_url, 0, swarm.piece_len - 1, true).await?;
+        let cold_4mib_ms = t_a.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("  [swarm-tv] phase A done ttfb={cold_ttfb_ms:.0}ms 4mib={cold_4mib_ms:.0}ms");
+
+        // Phase B: paced playback at 25 Mbit/s
+        let rate_bps = 25.0 * 1024.0 * 1024.0 / 8.0;
+        let played = paced_playback(
+            client,
+            &stream_url,
+            0,
+            rate_bps,
+            Duration::from_secs(playback_secs),
+            None,
+        )
+        .await?;
+
+        // Phase C: seeded seeks (10/35/55/80/95%), 4 MiB each
+        let mut seek_ttfbs = Vec::new();
+        let mut seek_4mib = Vec::new();
+        let mut verified = ok_a && played.verified;
+        for pct in [10usize, 35, 55, 80, 95] {
+            let off = swarm.size_bytes * pct / 100;
+            let off = off - (off % swarm.piece_len);
+            let t_s = Instant::now();
+            let (ttfb, got, ok) =
+                stream_range_and_measure(client, &stream_url, off, off + swarm.piece_len - 1, true)
+                    .await?;
+            seek_ttfbs.push(ttfb);
+            seek_4mib.push(t_s.elapsed().as_secs_f64() * 1000.0);
+            verified = verified && ok && got == swarm.piece_len;
+        }
+
+        // Phase E: churn â€” kill the two fastest seeders mid-playback
+        let kill_mark: Arc<std::sync::Mutex<Option<Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let kill_mark_c = Arc::clone(&kill_mark);
+        let play_url = stream_url.clone();
+        let client_c = client.clone();
+        let half_offset = swarm.size_bytes / 2;
+        let churn_handle = tokio::spawn(async move {
+            paced_playback(
+                &client_c,
+                &play_url,
+                half_offset,
+                rate_bps,
+                Duration::from_secs(25),
+                Some(kill_mark_c),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        {
+            let mut guard = kill_mark.lock().unwrap();
+            *guard = Some(Instant::now());
+        }
+        swarm.kill_fastest_two();
+        let churn = churn_handle.await.ok().and_then(Result::ok);
+        let (peak_rss_mib, _, _) = sampler.finish().await;
+
+        Ok::<SwarmIterReport, anyhow::Error>(SwarmIterReport {
+            cold_ttfb_ms,
+            cold_4mib_ms,
+            play_stalls: played.stalls,
+            play_stall_max_ms: played.stall_max_ms,
+            seek_ttfbs_ms: seek_ttfbs,
+            seek_4mib_ms: seek_4mib,
+            churn_recovery_ms: churn.as_ref().and_then(|c| c.recovery_ms),
+            churn_stalls: churn.as_ref().map_or(0, |c| c.stalls),
+            peak_rss_mib,
+            verified: verified
+                && churn
+                    .as_ref()
+                    .map_or(false, |c| c.verified && c.bytes_read > 0),
+        })
+    }
+    .await;
+    if result.is_err()
+        && let Ok(log_txt) = std::fs::read_to_string(ws.path.join("server.log"))
+    {
+        let tail: String = log_txt
+            .lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!(
+            "=== {label} swarm-tv server.log tail ===\n{tail}\n==============================="
+        );
+    }
+    child.shutdown_and_wait();
+    result
+}
+
 async fn run_suite_for_binary(
     label: &str,
     bin_path: &Path,
@@ -1420,6 +2343,325 @@ fn fmt_opt(val: Option<f64>, decimals: usize, suffix: &str) -> String {
         Some(v) => format!("{v:.decimals$}{suffix}"),
         None => "N/A".to_owned(),
     }
+}
+
+fn median_of(mut vals: Vec<f64>) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    percentile_sorted(&vals, 0.5)
+}
+
+async fn run_swarm_for_binary(
+    label: &str,
+    bin_path: &Path,
+    client: &Client,
+    seed: u64,
+    playback_secs: u64,
+    iterations: usize,
+) -> anyhow::Result<SwarmBinaryReport> {
+    println!(
+        "\n=== Swarm benchmarking {label} ({}) ===",
+        bin_path.display()
+    );
+    let binary_bytes = std::fs::metadata(bin_path)
+        .with_context(|| format!("missing binary {}", bin_path.display()))?
+        .len();
+    warmup_binary(bin_path, label).await?;
+
+    let mut version = String::new();
+    let mut startup_ms = 0.0f64;
+    let mut tv_iters = Vec::new();
+    let mut tv_preloads = Vec::new();
+    let mut desktop_preloads = Vec::new();
+
+    for iter_idx in 0..iterations.max(1) {
+        println!("  swarm iteration {}/{iterations}", iter_idx + 1);
+        let swarm = start_swarm(seed).await?;
+
+        // Probe version/startup once per binary on the first TV spawn wrapper:
+        // run_swarm_tv_iteration spawns internally, so capture version via a throwaway check
+        // is avoided; instead read it from the first spawn inside the iteration by
+        // spawning here would double cost â€” version is filled from iter 0 preload spawn below.
+        let tv = run_swarm_tv_iteration(client, bin_path, label, &swarm, playback_secs).await?;
+        println!(
+            "    TV: cold_ttfb={:.0}ms cold4={:.0}ms stalls={} (max {:.0}ms) seek_avg={:.0}ms churn_recovery={:?}ms rss={:.1}MiB verified={}",
+            tv.cold_ttfb_ms,
+            tv.cold_4mib_ms,
+            tv.play_stalls,
+            tv.play_stall_max_ms,
+            tv.seek_ttfbs_ms.iter().sum::<f64>() / tv.seek_ttfbs_ms.len().max(1) as f64,
+            tv.churn_recovery_ms.map(|v| v.round()),
+            tv.peak_rss_mib,
+            tv.verified
+        );
+        tv_iters.push(tv);
+
+        let tv_pre =
+            run_swarm_preload_phase(client, bin_path, label, &swarm, 64 * 1024 * 1024, 50).await?;
+        println!(
+            "    TV preload: {} bytes in {:.0}ms | ttfb0={:.0}ms ttfb50={:.0}ms verified={}",
+            tv_pre.goal_bytes,
+            tv_pre.preload_ms,
+            tv_pre.ttfb0_ms,
+            tv_pre.ttfb50_ms,
+            tv_pre.verified
+        );
+        tv_preloads.push(tv_pre);
+
+        let desk_pre =
+            run_swarm_preload_phase(client, bin_path, label, &swarm, 1024 * 1024 * 1024, 10)
+                .await?;
+        println!(
+            "    DESKTOP preload: {} bytes in {:.0}ms | ttfb0={:.0}ms ttfb50={:.0}ms verified={}",
+            desk_pre.goal_bytes,
+            desk_pre.preload_ms,
+            desk_pre.ttfb0_ms,
+            desk_pre.ttfb50_ms,
+            desk_pre.verified
+        );
+        desktop_preloads.push(desk_pre);
+
+        // Capture version/startup from a lightweight probe spawn on first iteration.
+        if version.is_empty() {
+            let ws = TempWorkspace::new(&format!("{label}-swarmprobe"))?;
+            let http_port = free_loopback_port()?;
+            let bt_port = free_loopback_port()?;
+            let (mut child, _, startup, ver) =
+                spawn_server(bin_path, &ws.path, http_port, bt_port, client).await?;
+            version = ver;
+            startup_ms = startup;
+            child.shutdown_and_wait();
+        }
+    }
+
+    Ok(SwarmBinaryReport {
+        label: label.to_owned(),
+        version,
+        binary_bytes,
+        startup_ms,
+        tv_iters,
+        tv_preloads,
+        desktop_preloads,
+    })
+}
+
+fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> String {
+    let mut md = String::new();
+    let _ = writeln!(md, "# Swarm Benchmark: deterministic multi-peer suite\n");
+    let _ = writeln!(
+        md,
+        "- **Swarm:** seeded (seed={}), 42 fake BEP-3 peers: 6 fast seeders, 4 mid seeders, 18 partial leechers (30â€“70% contiguous), 4 slow-drip (0.5â€“2 Mbit/s), 4 dead, 2 never-unchoke, 2 late joiners (+20s). TCP only; DHT/PEX disabled; peers proactively dial plain handshakes (tracker empty).",
+        args.swarm_seed
+    );
+    let _ = writeln!(
+        md,
+        "- **Torrent:** 4 GiB virtual file, 4 MiB pieces, deterministic pattern (served from memory)."
+    );
+    let _ = writeln!(
+        md,
+        "- **Profiles:** TV = CacheSize 64 MiB / PreloadCache 50% (goal 32 MiB, phases A/B/C/E + preload); DESKTOP = CacheSize 1 GiB / PreloadCache 10% (goal ~100 MiB, preload phase only). ConnectionsLimit=25 both."
+    );
+    let _ = writeln!(
+        md,
+        "- **Workload:** A cold TTFB+first 4 MiB; B paced playback at 25 Mbit/s ({}s, stall = chunk gap excess >300ms); C seeks at 10/35/55/80/95% (4 MiB each); E churn (kill 2 fastest seeders at +6s of a paced segment, recovery = 3 consecutive on-time chunks); D preload completion + post-preload TTFB at 0%/50%.",
+        args.swarm_playback_secs
+    );
+    for r in reports {
+        let _ = writeln!(
+            md,
+            "- **{}:** `{}` ({:.2} MiB, startup {:.0} ms)",
+            r.label,
+            r.version,
+            r.binary_bytes as f64 / 1048576.0,
+            r.startup_ms
+        );
+    }
+    md.push('\n');
+
+    let header = reports
+        .iter()
+        .map(|r| format!("{} ({})", r.label, r.version))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let _ = writeln!(md, "## TV profile (CacheSize 64 MiB)\n");
+    let _ = writeln!(md, "| Metric | {header} |");
+    let _ = writeln!(md, "|---|---:|");
+    let tv_rows: Vec<(&str, Box<dyn Fn(&SwarmBinaryReport) -> String>)> = vec![
+        (
+            "Cold TTFB (median)",
+            Box::new(|r| {
+                format!(
+                    "{:.0} ms",
+                    median_of(r.tv_iters.iter().map(|i| i.cold_ttfb_ms).collect())
+                )
+            }),
+        ),
+        (
+            "Cold first 4 MiB (median)",
+            Box::new(|r| {
+                format!(
+                    "{:.0} ms",
+                    median_of(r.tv_iters.iter().map(|i| i.cold_4mib_ms).collect())
+                )
+            }),
+        ),
+        (
+            "Playback stalls / max (median)",
+            Box::new(|r| {
+                let stalls = r.tv_iters.iter().map(|i| i.play_stalls as f64).collect();
+                let maxs = r.tv_iters.iter().map(|i| i.play_stall_max_ms).collect();
+                format!("{:.0} / {:.0} ms", median_of(stalls), median_of(maxs))
+            }),
+        ),
+        (
+            "Seek TTFB median (all seeks)",
+            Box::new(|r| {
+                let all: Vec<f64> = r
+                    .tv_iters
+                    .iter()
+                    .flat_map(|i| i.seek_ttfbs_ms.clone())
+                    .collect();
+                format!("{:.0} ms", median_of(all))
+            }),
+        ),
+        (
+            "Seek 4 MiB median (all seeks)",
+            Box::new(|r| {
+                let all: Vec<f64> = r
+                    .tv_iters
+                    .iter()
+                    .flat_map(|i| i.seek_4mib_ms.clone())
+                    .collect();
+                format!("{:.0} ms", median_of(all))
+            }),
+        ),
+        (
+            "Seek TTFB per offset median (10/35/55/80/95%)",
+            Box::new(|r| {
+                (0..5)
+                    .map(|k| {
+                        let vals: Vec<f64> = r
+                            .tv_iters
+                            .iter()
+                            .filter_map(|i| i.seek_ttfbs_ms.get(k).copied())
+                            .collect();
+                        format!("{:.0}", median_of(vals))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            }),
+        ),
+        (
+            "Churn recovery (median, stalls)",
+            Box::new(|r| {
+                let vals: Vec<f64> = r
+                    .tv_iters
+                    .iter()
+                    .filter_map(|i| i.churn_recovery_ms)
+                    .collect();
+                let stalls = median_of(r.tv_iters.iter().map(|i| i.churn_stalls as f64).collect());
+                if vals.is_empty() {
+                    format!("DNF (stalls {stalls:.0})")
+                } else {
+                    format!("{:.0} ms (stalls {stalls:.0})", median_of(vals))
+                }
+            }),
+        ),
+        (
+            "Preload 32 MiB goal (median)",
+            Box::new(|r| {
+                if r.tv_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.0} ms (goal {} B)",
+                        median_of(r.tv_preloads.iter().map(|p| p.preload_ms).collect()),
+                        r.tv_preloads[0].goal_bytes
+                    )
+                }
+            }),
+        ),
+        (
+            "Post-preload TTFB 0% / 50% (median)",
+            Box::new(|r| {
+                if r.tv_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.0} / {:.0} ms",
+                        median_of(r.tv_preloads.iter().map(|p| p.ttfb0_ms).collect()),
+                        median_of(r.tv_preloads.iter().map(|p| p.ttfb50_ms).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Peak RSS (median)",
+            Box::new(|r| {
+                format!(
+                    "{:.1} MiB",
+                    median_of(r.tv_iters.iter().map(|i| i.peak_rss_mib).collect())
+                )
+            }),
+        ),
+        (
+            "Verified (all iterations)",
+            Box::new(|r| {
+                let ok = r.tv_iters.iter().all(|i| i.verified)
+                    && r.tv_preloads.iter().all(|p| p.verified);
+                ok.to_string()
+            }),
+        ),
+    ];
+    for (name, f) in &tv_rows {
+        let cells = reports.iter().map(|r| f(r)).collect::<Vec<_>>().join(" | ");
+        let _ = writeln!(md, "| {name} | {cells} |");
+    }
+
+    let _ = writeln!(md, "\n## DESKTOP profile (CacheSize 1 GiB, preload only)\n");
+    let _ = writeln!(md, "| Metric | {header} |");
+    let _ = writeln!(md, "|---|---:|");
+    let desk_rows: Vec<(&str, Box<dyn Fn(&SwarmBinaryReport) -> String>)> = vec![
+        (
+            "Preload ~100 MiB (median)",
+            Box::new(|r| {
+                if r.desktop_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.0} ms (goal {} B)",
+                        median_of(r.desktop_preloads.iter().map(|p| p.preload_ms).collect()),
+                        r.desktop_preloads[0].goal_bytes
+                    )
+                }
+            }),
+        ),
+        (
+            "Post-preload TTFB 0% / 50% (median)",
+            Box::new(|r| {
+                if r.desktop_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.0} / {:.0} ms",
+                        median_of(r.desktop_preloads.iter().map(|p| p.ttfb0_ms).collect()),
+                        median_of(r.desktop_preloads.iter().map(|p| p.ttfb50_ms).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Verified (all iterations)",
+            Box::new(|r| r.desktop_preloads.iter().all(|p| p.verified).to_string()),
+        ),
+    ];
+    for (name, f) in &desk_rows {
+        let cells = reports.iter().map(|r| f(r)).collect::<Vec<_>>().join(" | ");
+        let _ = writeln!(md, "| {name} | {cells} |");
+    }
+    md
 }
 
 fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> String {
@@ -1677,6 +2919,41 @@ async fn main() -> anyhow::Result<()> {
         .pool_max_idle_per_host(128)
         .timeout(Duration::from_secs(60))
         .build()?;
+
+    if args.swarm {
+        let mut bins: Vec<(String, PathBuf)> = vec![
+            ("Go (original)".to_owned(), args.go_bin.clone()),
+            ("Rust-A".to_owned(), args.rs_bin.clone()),
+        ];
+        if let Some(third) = &args.third_bin {
+            if !third.exists() {
+                bail!("third binary not found at {}", third.display());
+            }
+            bins.push((args.third_label.clone(), third.clone()));
+        }
+        let mut reports = Vec::new();
+        for (label, path) in &bins {
+            let report = run_swarm_for_binary(
+                label,
+                path,
+                &client,
+                args.swarm_seed,
+                args.swarm_playback_secs,
+                args.swarm_iterations,
+            )
+            .await?;
+            reports.push(report);
+        }
+        let markdown = render_swarm_markdown(&reports, &args);
+        std::fs::write(&args.out_md, &markdown)
+            .with_context(|| format!("failed to write {}", args.out_md.display()))?;
+        println!(
+            "\nSwarm benchmark complete! Report written to {}",
+            args.out_md.display()
+        );
+        println!("\n{markdown}");
+        return Ok(());
+    }
 
     let synth_bytes = args.synth_mb * 1024 * 1024;
     println!(
