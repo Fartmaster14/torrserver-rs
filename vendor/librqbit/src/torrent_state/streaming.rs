@@ -347,6 +347,29 @@ macro_rules! poll_try_io {
     }};
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyReadErrAction {
+    Evicted,
+    RetryNow,
+    ParkDirty,
+}
+
+fn classify_dirty_read_err(have_now: bool, avail_now: usize) -> DirtyReadErrAction {
+    if have_now {
+        DirtyReadErrAction::Evicted
+    } else if avail_now > 0 {
+        DirtyReadErrAction::RetryNow
+    } else {
+        DirtyReadErrAction::ParkDirty
+    }
+}
+
+fn crossed_piece_boundary(file_abs_offset: u64, prev_pos: u64, new_pos: u64, dpl: u64) -> bool {
+    let dpl = dpl.max(1);
+    (file_abs_offset.saturating_add(prev_pos) / dpl)
+        != (file_abs_offset.saturating_add(new_pos) / dpl)
+}
+
 impl AsyncRead for FileStream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -460,12 +483,42 @@ impl AsyncRead for FileStream {
                                 if have {
                                     ReadAttempt::Evicted(e)
                                 } else {
-                                    self.streams.register_waker(
-                                        self.stream_id,
-                                        cx.waker().clone(),
-                                        true,
-                                    );
-                                    ReadAttempt::DirtyPending
+                                    let g2 = l.lock_read("poll_read_dirty_err_recheck");
+                                    let pieces2 = g2.get_pieces().ok();
+                                    let have_now = pieces2
+                                        .map(|pieces| {
+                                            pieces.chunks().get_have_pieces().as_slice()
+                                                [current.id.get() as usize]
+                                        })
+                                        .unwrap_or(false);
+                                    let avail_now = pieces2
+                                        .map(|pieces| {
+                                            pieces.chunks().contiguous_downloaded_bytes(
+                                                current.id,
+                                                current.piece_offset,
+                                            )
+                                        })
+                                        .unwrap_or(0);
+                                    match classify_dirty_read_err(have_now, avail_now) {
+                                        DirtyReadErrAction::Evicted => {
+                                            drop(g2);
+                                            ReadAttempt::Evicted(e)
+                                        }
+                                        DirtyReadErrAction::RetryNow => {
+                                            drop(g2);
+                                            cx.waker().wake_by_ref();
+                                            ReadAttempt::DirtyPending
+                                        }
+                                        DirtyReadErrAction::ParkDirty => {
+                                            self.streams.register_waker(
+                                                self.stream_id,
+                                                cx.waker().clone(),
+                                                true,
+                                            );
+                                            drop(g2);
+                                            ReadAttempt::DirtyPending
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -826,8 +879,9 @@ impl FileStream {
     fn advance(&mut self, diff: u64) {
         let prev_pos = self.position;
         let new_pos = prev_pos + diff;
-        let dpl = self.metadata.lengths().default_piece_length().max(1) as u64;
-        let crossed_piece = (prev_pos / dpl) != (new_pos / dpl);
+        let dpl = self.metadata.lengths().default_piece_length() as u64;
+        let crossed_piece =
+            crossed_piece_boundary(self.file_torrent_abs_offset, prev_pos, new_pos, dpl);
         let hit_bound = self
             .max_end
             .is_some_and(|m| new_pos >= m.min(self.file_len));
@@ -1175,5 +1229,40 @@ mod tests {
         assert!(streams.should_check_idle_streams(1_000));
         assert!(!streams.should_check_idle_streams(1_500));
         assert!(streams.should_check_idle_streams(2_000));
+    }
+
+    #[test]
+    fn dirty_read_err_classification_handles_completed_evicted_retry_and_discard() {
+        assert_eq!(
+            classify_dirty_read_err(true, 0),
+            DirtyReadErrAction::Evicted
+        );
+        assert_eq!(
+            classify_dirty_read_err(true, 65536),
+            DirtyReadErrAction::Evicted
+        );
+        assert_eq!(
+            classify_dirty_read_err(false, 16384),
+            DirtyReadErrAction::RetryNow
+        );
+        assert_eq!(
+            classify_dirty_read_err(false, 0),
+            DirtyReadErrAction::ParkDirty
+        );
+    }
+
+    #[test]
+    fn crossed_piece_boundary_accounts_for_multifile_abs_offset() {
+        let dpl = 4 * 1024 * 1024u64;
+        let abs = 3 * 1024 * 1024u64;
+        // File starts at 3 MiB into piece 0; advancing 512 KiB -> 1.5 MiB crosses 4 MiB boundary.
+        assert!(crossed_piece_boundary(
+            abs,
+            512 * 1024,
+            1536 * 1024,
+            dpl
+        ));
+        // Advancing within the same piece (128 KiB -> 512 KiB, abs 3 MiB) does not cross.
+        assert!(!crossed_piece_boundary(abs, 128 * 1024, 512 * 1024, dpl));
     }
 }

@@ -92,6 +92,13 @@ pub struct PieceTracker {
 pub type CoopOwnerStat = (PeerHandle, Duration, usize);
 pub type CoopCompletion = (Duration, Vec<CoopOwnerStat>);
 
+fn peer_speed_thresholds(default_piece_len: u32) -> (Duration, Duration) {
+    let scale_bytes = u64::from(default_piece_len).max(4 * 1024 * 1024);
+    let fast_ms = (1200u64.saturating_mul(scale_bytes)) / (4 * 1024 * 1024);
+    let slow_ms = (3000u64.saturating_mul(scale_bytes)) / (4 * 1024 * 1024);
+    (Duration::from_millis(fast_ms), Duration::from_millis(slow_ms))
+}
+
 impl PieceTracker {
     // === CONSTRUCTION ===
 
@@ -246,16 +253,18 @@ impl PieceTracker {
             })
             .collect();
 
-        let fast_peer = req
-            .peer_avg_time
-            .is_some_and(|avg| avg <= Duration::from_millis(1200));
-        let slow_peer = req
-            .peer_avg_time
-            .is_some_and(|avg| avg > Duration::from_millis(3000));
+        let (fast_thresh, slow_thresh) = peer_speed_thresholds(lengths.default_piece_length());
+        let fast_peer = req.peer_avg_time.is_some_and(|avg| avg <= fast_thresh);
+        let slow_peer = req.peer_avg_time.is_some_and(|avg| avg > slow_thresh);
 
         for (pos, head) in urgent_candidates {
+            let head_stalled = self
+                .inflight
+                .get(&head)
+                .is_some_and(|i| i.last_chunk_at.elapsed() >= Duration::from_secs(2));
             if slow_peer
                 && coop_multi_peer
+                && !head_stalled
                 && self.inflight.get(&head).is_some_and(|i| i.peer != req.peer)
             {
                 continue;
@@ -339,16 +348,15 @@ impl PieceTracker {
                 }
             }
 
-            // Pass 2: oldest-first hedged re-requesting of stalled chunks (skip slow peers)
-            if picked.is_empty() && !slow_peer {
+            // Pass 2: oldest-first hedged re-requesting of stalled chunks (skip slow peers unless head stalled)
+            if picked.is_empty() && (!slow_peer || head_stalled) {
                 let mut candidates: Vec<(Instant, ChunkInfo)> = lengths
                     .iter_chunk_infos(head)
                     .filter_map(|ci| {
                         let idx = ci.chunk_index as usize;
                         if !self.chunks.is_chunk_downloaded(&ci)
                             && !already_requested(&ci)
-                            && let Some(Some((owner, sent_at))) = slots.get(idx).copied()
-                            && owner != req.peer
+                            && let Some(Some((_owner, sent_at))) = slots.get(idx).copied()
                             && sent_at.elapsed() >= hedge_after
                         {
                             Some((sent_at, ci))
@@ -2047,5 +2055,185 @@ mod tests {
             resteal.is_none(),
             "try_steal_urgent must not immediately re-steal freshly stolen piece, got {resteal:?}"
         );
+    }
+
+    #[test]
+    fn test_speed_thresholds_scale_with_large_pieces() {
+        assert_eq!(
+            peer_speed_thresholds(16 * 1024),
+            (Duration::from_millis(1200), Duration::from_millis(3000))
+        );
+        assert_eq!(
+            peer_speed_thresholds(4 * 1024 * 1024),
+            (Duration::from_millis(1200), Duration::from_millis(3000))
+        );
+        assert_eq!(
+            peer_speed_thresholds(16 * 1024 * 1024),
+            (Duration::from_millis(4800), Duration::from_millis(12000))
+        );
+        assert_eq!(
+            peer_speed_thresholds(32 * 1024 * 1024),
+            (Duration::from_millis(9600), Duration::from_millis(24000))
+        );
+
+        // A 6 s EMA peer on a 16 MiB piece is NOT slow (threshold is 12 s), so it co-op joins another peer's head.
+        let piece_len = 16 * 1024 * 1024u32;
+        let num_pieces = 2u32;
+        let total_len = piece_len as u64 * num_pieces as u64;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..num_pieces as usize {
+            selected.set(i, true);
+        }
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "large.mkv".into(),
+            offset_in_torrent: 0,
+            len: total_len,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let p1 = lengths.validate_piece_index(1).unwrap();
+
+        let first = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: Some(Duration::from_secs(6)),
+                    priority_pieces: vec![p0, p1].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| true,
+                },
+                256,
+                true,
+                None,
+                None,
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(first.0, p0);
+
+        let second = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_secs(6)),
+                    priority_pieces: vec![p0, p1].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| true,
+                },
+                256,
+                true,
+                None,
+                None,
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(second.0, p0);
+        assert!(matches!(second.2, AcquireResult::CoopJoined(p) if p == p0));
+    }
+
+    #[test]
+    fn test_coop_pass2_recovers_aborted_own_slot_and_stalled_head_allows_slow_peer() {
+        let piece_len = 4 * 1024 * 1024u32;
+        let num_pieces = 2u32;
+        let total_len = piece_len as u64 * num_pieces as u64;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..num_pieces as usize {
+            selected.set(i, true);
+        }
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "test4m.mkv".into(),
+            offset_in_torrent: 0,
+            len: total_len,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let p1 = lengths.validate_piece_index(1).unwrap();
+
+        // Reserve p0 for peer(1) and mark all slots owned by peer(1) with aged timestamp (1 s ago).
+        tracker.reserve_piece(p0, peer(1));
+        let aged = Instant::now() - Duration::from_secs(1);
+        let total_chunks = lengths.chunks_per_piece(p0) as usize;
+        tracker
+            .shared_head_chunks
+            .insert(p0, vec![Some((peer(1), aged)); total_chunks]);
+
+        // Peer(1) calls again: chunk 0 is still actively requested, chunks >= 1 were aborted (already_requested == false).
+        // Pass 2 must recover peer(1)'s own aged unrequested slots while skipping chunk 0.
+        let recovered = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: Some(Duration::from_millis(500)),
+                    priority_pieces: vec![p0, p1].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| true,
+                },
+                16,
+                true,
+                None,
+                None,
+                |_| true,
+                |ci| ci.chunk_index == 0,
+            )
+            .unwrap();
+        assert_eq!(recovered.0, p0);
+        assert!(matches!(recovered.2, AcquireResult::CoopJoined(p) if p == p0));
+        assert!(
+            recovered.1.iter().all(|ci| ci.chunk_index != 0),
+            "active chunk 0 must be skipped"
+        );
+        assert!(
+            !recovered.1.is_empty(),
+            "aborted own slots must be recovered in Pass 2"
+        );
+
+        // Now mark p0 as stalled (>= 2 s since last_chunk_at) and verify a slow_peer (> 3 s) can hedge p0.
+        if let Some(ip0) = tracker.inflight.get_mut(&p0) {
+            ip0.last_chunk_at = Instant::now() - Duration::from_secs(3);
+        }
+        let slow_hedged = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_secs(5)),
+                    priority_pieces: vec![p0, p1].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| true,
+                },
+                16,
+                true,
+                None,
+                None,
+                |_| true,
+                |ci| ci.chunk_index == 0,
+            )
+            .unwrap();
+        assert_eq!(slow_hedged.0, p0);
+        assert!(matches!(slow_hedged.2, AcquireResult::CoopJoined(p) if p == p0));
+        assert!(!slow_hedged.1.is_empty());
     }
 }

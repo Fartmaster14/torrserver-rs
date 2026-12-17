@@ -288,6 +288,7 @@ pub(crate) struct LivePeerState {
     pub connection_kind: ConnectionKind,
     pub handshake_at: Instant,
     pub is_probe: bool,
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl LivePeerState {
@@ -311,6 +312,7 @@ impl LivePeerState {
             connection_kind,
             handshake_at: Instant::now(),
             is_probe: false,
+            cancel_token: None,
         }
     }
 

@@ -2515,7 +2515,11 @@ async fn run_swarm_preempt_phase(
         )
         .await
         .context("preempt 25 Mbit/s playback phase")?;
-        verified = verified && fast_play.verified && fast_play.bytes_read > 0;
+        let expected_fast_min_bytes = ((fast_rate_bps * 20.0) * 0.80) as usize;
+        verified = verified
+            && fast_play.verified
+            && fast_play.bytes_read >= expected_fast_min_bytes
+            && fast_play.stalls <= 1;
 
         let status_after: Value = client
             .post(format!("{base_url}/torrents"))

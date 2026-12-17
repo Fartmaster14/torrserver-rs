@@ -174,13 +174,33 @@ const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 5;
 const PREEMPT_HANDSHAKE_GRACE: Duration = Duration::from_secs(60);
 const PROBE_BITFIELD_TIMEOUT: Duration = Duration::from_secs(2);
-const PREEMPT_PROMOTE_WAIT: Duration = Duration::from_millis(250);
+const PREEMPT_PROMOTE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IncumbentCandidate {
     pub addr: SocketAddr,
     pub last_useful_at_ms: u64,
     pub handshake_at: Instant,
+}
+
+pub(crate) fn first_inflight_needed_owner<I>(
+    pieces: &PieceTracker,
+    priority_pieces: I,
+) -> Option<PeerHandle>
+where
+    I: IntoIterator<Item = ValidPieceIndex>,
+{
+    let chunks = pieces.chunks();
+    for p in priority_pieces
+        .into_iter()
+        .filter(|p| !chunks.is_piece_have(*p))
+        .take(64)
+    {
+        if let Some(ip) = pieces.get_inflight(p) {
+            return Some(ip.peer);
+        }
+    }
+    None
 }
 
 /// Pure, deterministic Go worst-bad-incumbent selector (worst half by `last_useful_at_ms`,
@@ -383,6 +403,7 @@ impl TorrentStateLive {
                         state
                             .up_speed_estimator
                             .add_snapshot(stats.uploaded_bytes, None, now);
+                        state.park_idle_streams();
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -458,6 +479,7 @@ impl TorrentStateLive {
             Ok(permit) => (Some(permit), None),
             Err(_) => {
                 if self.files.wants_pieces()
+                    && self.probe_semaphore.available_permits() > 0
                     && self.has_bad_incumbent()
                     && let Ok(probe) = self.probe_semaphore.clone().try_acquire_owned()
                 {
@@ -595,6 +617,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
+            on_handshake_notify: Default::default(),
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             dial_permit: Mutex::new(None),
@@ -610,6 +633,10 @@ impl TorrentStateLive {
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
+        self.peers
+            .with_live_mut(checked_peer.addr, "attach_cancel_token", |live| {
+                live.cancel_token = Some(handler.cancel_token.clone());
+            });
         let keep_alive_interval = self.shared.options.peer_keep_alive_interval.or_else(|| {
             self.shared
                 .options
@@ -640,6 +667,7 @@ impl TorrentStateLive {
                 checked_peer,
                 self.have_broadcast_tx.subscribe()
             ) => {r}
+            _ = handler.cancel_token.cancelled() => Err(Error::Disconnect)
         };
 
         match res {
@@ -671,6 +699,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr,
             incoming: false,
+            on_handshake_notify: Default::default(),
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             dial_permit: Mutex::new(Some(dial_permit)),
@@ -727,6 +756,7 @@ impl TorrentStateLive {
         let res = tokio::select! {
             r = requester => {r}
             r = conn_manager => {r}
+            _ = handler.cancel_token.cancelled() => Err(Error::Disconnect)
         };
 
         match res {
@@ -805,6 +835,7 @@ impl TorrentStateLive {
                     break None;
                 }
                 if state.files.wants_pieces()
+                    && state.probe_semaphore.available_permits() > 0
                     && state.has_bad_incumbent()
                     && let Ok(p) = state.probe_semaphore.clone().try_acquire_owned()
                 {
@@ -894,20 +925,26 @@ impl TorrentStateLive {
             out
         };
 
+        let now = Instant::now();
+        if !candidates
+            .iter()
+            .any(|c| now.saturating_duration_since(c.handshake_at) >= PREEMPT_HANDSHAKE_GRACE)
+        {
+            return None;
+        }
+
         // Step (b) — Exempt head owner (one _locked.read(), no peers).
-        let head_piece = self.streams.iter_next_pieces(&self.lengths).next();
-        let exempt_head_owner = head_piece.and_then(|head| {
+        let exempt_head_owner = {
             let g = self.lock_read("preempt_head_check");
-            g.get_pieces()
-                .ok()
-                .and_then(|pt| pt.get_inflight(head))
-                .map(|ip| ip.peer)
-        });
+            g.get_pieces().ok().and_then(|pt| {
+                first_inflight_needed_owner(pt, self.streams.iter_next_pieces(&self.lengths))
+            })
+        };
 
         // Step (c) — Pure deterministic selection.
         pick_worst_bad_incumbent(
             &candidates,
-            Instant::now(),
+            now,
             PREEMPT_HANDSHAKE_GRACE,
             exclude_addr,
             exempt_head_owner,
@@ -924,10 +961,12 @@ impl TorrentStateLive {
         h: Handshake,
         connection_kind: ConnectionKind,
         is_probe: bool,
+        cancel_token: CancellationToken,
     ) {
         self.peers.with_peer_mut(handle, "set_peer_live", |p| {
             if let Some(live) = p.connecting_to_live(h.peer_id, &self.peers, connection_kind) {
                 live.is_probe = is_probe;
+                live.cancel_token = Some(cancel_token);
             }
         });
     }
@@ -1499,8 +1538,9 @@ struct PeerHandler {
     live_permit: Mutex<Option<OwnedSemaphorePermit>>,
     probe_permit: Mutex<Option<OwnedSemaphorePermit>>,
 
-    // This is used to unpause chunk requester once the bitfield
+    // This is used to unpause chunk requester once handshake / bitfield
     // is received.
+    on_handshake_notify: Notify,
     on_bitfield_notify: Notify,
 
     addr: SocketAddr,
@@ -1623,16 +1663,34 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             if let Ok(permit) = self.state.peer_semaphore.clone().try_acquire_owned() {
                 *self.live_permit.lock() = Some(permit);
                 drop(self.probe_permit.lock().take());
-                self.state.set_peer_live(self.addr, handshake, ckind, false);
+                self.state.set_peer_live(
+                    self.addr,
+                    handshake,
+                    ckind,
+                    false,
+                    self.cancel_token.clone(),
+                );
             } else if self.probe_permit.lock().is_some() {
-                self.state.set_peer_live(self.addr, handshake, ckind, true);
+                self.state.set_peer_live(
+                    self.addr,
+                    handshake,
+                    ckind,
+                    true,
+                    self.cancel_token.clone(),
+                );
             } else {
                 anyhow::bail!("live peer concurrency limit reached");
             }
         } else {
-            self.state
-                .set_peer_live(self.addr, handshake, ckind, self.is_probe());
+            self.state.set_peer_live(
+                self.addr,
+                handshake,
+                ckind,
+                self.is_probe(),
+                self.cancel_token.clone(),
+            );
         }
+        self.on_handshake_notify.notify_waiters();
         Ok(())
     }
 
@@ -1994,7 +2052,6 @@ impl PeerHandler {
 
         // Release stale in-flight pieces from prior seek positions before reserving new chunks
         // so rapid seeking doesn't saturate the in-flight limit or peer pipelines.
-        self.state.park_idle_streams();
         self.state.prune_abandoned_inflight_pieces();
 
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
@@ -2229,14 +2286,22 @@ impl PeerHandler {
 
     async fn wait_for_any_notify(&self, notify: &Notify, check: impl Fn() -> bool) {
         loop {
-            // To remove possibility of races, we first grab a token, then check
+            // To remove possibility of races, we first grab and enable a token, then check
             // if we need it, and only if so, await.
-            let notified = notify.notified();
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
             if check() {
                 return;
             }
             notified.await;
         }
+    }
+
+    async fn wait_for_handshake(&self) {
+        self.wait_for_any_notify(&self.on_handshake_notify, || {
+            self.live_handshake_at().is_some()
+        })
+        .await;
     }
 
     async fn wait_for_bitfield(&self) {
@@ -2499,10 +2564,17 @@ impl PeerHandler {
         let Some(victim_addr) = self.state.select_eviction_candidate(Some(self.addr)) else {
             return false;
         };
-        let Some(victim_tx) = self.state.peers.with_live(victim_addr, |l| l.tx.clone()) else {
+        let Some((victim_tx, victim_cancel)) = self
+            .state
+            .peers
+            .with_live(victim_addr, |l| (l.tx.clone(), l.cancel_token.clone()))
+        else {
             return false;
         };
         let _ = victim_tx.send(WriterRequest::Disconnect(Ok(())));
+        if let Some(tok) = victim_cancel {
+            tok.cancel();
+        }
         match tokio::time::timeout(
             PREEMPT_PROMOTE_WAIT,
             self.state.peer_semaphore.clone().acquire_owned(),
@@ -2518,6 +2590,7 @@ impl PeerHandler {
     // The moment this ends, the peer is disconnected.
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
+        self.wait_for_handshake().await;
         if self.is_probe() {
             if tokio::time::timeout(PROBE_BITFIELD_TIMEOUT, self.wait_for_bitfield())
                 .await
@@ -3643,6 +3716,132 @@ mod stall_rotation_tests {
                 .iter()
                 .any(|&p| empty_bitfield.get(p).is_some_and(|b| *b));
             assert!(!has_wanted);
+        });
+    }
+
+    #[test]
+    fn first_inflight_needed_owner_skips_completed_head_and_exempts_next_inflight() {
+        use crate::bitv::BitV;
+        let num_pieces = 4u32;
+        let piece_len = 16384u32;
+        let total_len = piece_len as u64 * num_pieces as u64;
+        let lengths = librqbit_core::lengths::Lengths::new(total_len, piece_len).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let mut have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        // Mark piece 0 as already downloaded (have).
+        have.set(0, true);
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..num_pieces as usize {
+            selected.set(i, true);
+        }
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "test.mkv".into(),
+            offset_in_torrent: 0,
+            len: total_len,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let file_priorities: FilePriorities = vec![0];
+        let chunks =
+            ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
+
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let p1 = lengths.validate_piece_index(1).unwrap();
+        let p2 = lengths.validate_piece_index(2).unwrap();
+        let peer_a: PeerHandle = "10.0.0.1:6881".parse().unwrap();
+        let peer_b: PeerHandle = "10.0.0.2:6881".parse().unwrap();
+        let acq = tracker.acquire_streaming_chunks(
+            AcquireRequest {
+                peer: peer_a,
+                peer_avg_time: None,
+                priority_pieces: vec![p0, p1, p2].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            },
+            16,
+            true,
+            None,
+            None,
+            |_| true,
+            |_| false,
+        );
+        assert!(matches!(acq, Some((p, _, AcquireResult::Reserved(_))) if p == p1));
+
+        let exempt = first_inflight_needed_owner(&tracker, [p0, p1, p2]);
+        assert_eq!(exempt, Some(peer_a));
+
+        let now = Instant::now();
+        let grace = PREEMPT_HANDSHAKE_GRACE;
+        let peer_c: PeerHandle = "10.0.0.3:6881".parse().unwrap();
+        let peer_d: PeerHandle = "10.0.0.4:6881".parse().unwrap();
+        let candidates = vec![
+            IncumbentCandidate {
+                addr: peer_a,
+                last_useful_at_ms: 0,
+                handshake_at: now - Duration::from_secs(120),
+            },
+            IncumbentCandidate {
+                addr: peer_b,
+                last_useful_at_ms: 50,
+                handshake_at: now - Duration::from_secs(120),
+            },
+            IncumbentCandidate {
+                addr: peer_c,
+                last_useful_at_ms: 100,
+                handshake_at: now - Duration::from_secs(120),
+            },
+            IncumbentCandidate {
+                addr: peer_d,
+                last_useful_at_ms: 200,
+                handshake_at: now - Duration::from_secs(120),
+            },
+        ];
+        assert_eq!(
+            pick_worst_bad_incumbent(&candidates, now, grace, None, exempt),
+            Some(peer_b)
+        );
+    }
+
+    #[test]
+    fn probe_cancellation_releases_victim_permit_promptly() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let peer_semaphore = Arc::new(Semaphore::new(1));
+            let victim_permit = peer_semaphore.clone().try_acquire_owned().unwrap();
+            let victim_token = CancellationToken::new();
+            let victim_token_child = victim_token.clone();
+
+            tokio::spawn(async move {
+                let _permit = victim_permit;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = victim_token_child.cancelled() => {}
+                }
+            });
+
+            // Cancel victim token and verify permit is freed well within PREEMPT_PROMOTE_WAIT (500 ms).
+            victim_token.cancel();
+            let acquired = tokio::time::timeout(
+                PREEMPT_PROMOTE_WAIT,
+                peer_semaphore.clone().acquire_owned(),
+            )
+            .await;
+            assert!(acquired.is_ok(), "victim permit must be released promptly");
+
+            // Also verify enable() + notify_waiters() race-free wakeup.
+            let notify = Notify::new();
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
+            notify.notify_waiters();
+            tokio::time::timeout(Duration::from_millis(50), notified)
+                .await
+                .expect("notification fired between enable() and .await must not be missed");
         });
     }
 }
