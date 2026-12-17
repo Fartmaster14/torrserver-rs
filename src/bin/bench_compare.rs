@@ -97,6 +97,10 @@ struct BenchArgs {
     /// Display label for the optional third binary.
     #[arg(long, default_value = "Rust-B")]
     third_label: String,
+
+    /// Run the opt-in 70s idle-reader pause/resume test in --swarm mode.
+    #[arg(long, default_value_t = false)]
+    pause_test: bool,
 }
 
 struct TempWorkspace {
@@ -1944,6 +1948,14 @@ struct PreloadReport {
     verified: bool,
 }
 
+#[derive(Default, Clone)]
+struct PauseTestReport {
+    readers_after_65s: usize,
+    resume_ttfb_ms: f64,
+    resume_4mib_ms: f64,
+    verified: bool,
+}
+
 #[derive(Clone)]
 struct SwarmBinaryReport {
     label: String,
@@ -1953,6 +1965,7 @@ struct SwarmBinaryReport {
     tv_iters: Vec<SwarmIterReport>,
     tv_preloads: Vec<PreloadReport>,
     desktop_preloads: Vec<PreloadReport>,
+    pause_report: Option<PauseTestReport>,
 }
 
 async fn run_swarm_preload_phase(
@@ -2174,6 +2187,181 @@ async fn run_swarm_tv_iteration(
     result
 }
 
+async fn run_swarm_pause_phase(
+    client: &Client,
+    bin_path: &Path,
+    label: &str,
+    swarm: &SwarmCtx,
+) -> anyhow::Result<PauseTestReport> {
+    let ws = TempWorkspace::new(&format!("{label}-swarmpause"))?;
+    let http_port = free_loopback_port()?;
+    let bt_port = free_loopback_port()?;
+    let (mut child, base_url, _, _) =
+        spawn_server(bin_path, &ws.path, http_port, bt_port, client).await?;
+    let pause_client = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+    let result = async {
+        configure_swarm_settings(client, &base_url, 64 * 1024 * 1024, 50).await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (hash, file_id) = upload_torrent(
+            client,
+            &base_url,
+            swarm.torrent_bytes.as_ref(),
+            "bench_swarm.mkv",
+        )
+        .await?;
+        let stream_url =
+            format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
+        let _dial_handles = swarm.dial_all(bt_port);
+        eprintln!("  [swarm-pause] upload done hash={hash}, dialed swarm peers");
+
+        // 1. Open Reader A at offset 0%, read 4 MiB (verify byte-exact), then stop reading.
+        let mut resp_a = pause_client
+            .get(&stream_url)
+            .header(reqwest::header::RANGE, "bytes=0-")
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut read_a = 0usize;
+        let mut expected_buf = Vec::new();
+        let mut verified = true;
+        while read_a < swarm.piece_len {
+            let chunk = tokio::time::timeout(Duration::from_secs(45), resp_a.chunk())
+                .await
+                .context("Reader A initial 4 MiB timeout")??
+                .context("Reader A unexpected EOF during initial 4 MiB")?;
+            expected_buf.resize(chunk.len(), 0);
+            deterministic_pattern_chunk(read_a, &mut expected_buf);
+            if chunk.as_ref() != expected_buf.as_slice() {
+                verified = false;
+            }
+            read_a += chunk.len();
+        }
+        let pause_start = Instant::now();
+        eprintln!("  [swarm-pause] Reader A read {read_a} B, now paused (kept open)");
+
+        // 2. Open Reader B at offset 50% and stream continuously at paced rate for 70s.
+        let half_off = (swarm.size_bytes / 2) - ((swarm.size_bytes / 2) % swarm.piece_len);
+        let rate_bps = 25.0 * 1024.0 * 1024.0 / 8.0;
+        let url_b = stream_url.clone();
+        let client_b = pause_client.clone();
+        let reader_b_handle = tokio::spawn(async move {
+            paced_playback(
+                &client_b,
+                &url_b,
+                half_off,
+                rate_bps,
+                Duration::from_secs(78),
+                None,
+            )
+            .await
+        });
+
+        // 3. After 65s..75s (allowing up to 10s for Reader A's 1 MiB socket buffer to finish filling
+        // before the 60s idle timer starts), query POST /cache and assert Reader A's cursor is dropped.
+        let mut readers_after_65s = 0usize;
+        for check_sec in [65u64, 70, 75] {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                pause_start + Duration::from_secs(check_sec),
+            ))
+            .await;
+            let cache_resp: Value = client
+                .post(format!("{base_url}/cache"))
+                .json(&serde_json::json!({ "action": "get", "hash": hash }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let readers = cache_resp["Readers"]
+                .as_array()
+                .context("missing Readers array in /cache response")?;
+            readers_after_65s = readers.len();
+            eprintln!(
+                "  [swarm-pause] /cache Readers at {check_sec}s: len={readers_after_65s} ({readers:?})"
+            );
+            if readers_after_65s == 1 {
+                let active_start = readers[0]["Start"].as_i64().unwrap_or(-1);
+                let half_piece = (half_off / swarm.piece_len) as i64;
+                if active_start < half_piece.saturating_sub(2) {
+                    anyhow::bail!(
+                        "expected remaining reader near piece {half_piece}, got Start={active_start}"
+                    );
+                }
+                break;
+            }
+        }
+        if readers_after_65s != 1 {
+            if !label.starts_with("Go") {
+                anyhow::bail!(
+                    "expected 1 active reader after idle pause, got {readers_after_65s}"
+                );
+            }
+            verified = false;
+        }
+
+        // 4. At 78s, join Reader B and resume reading 4 MiB from Reader A.
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            pause_start + Duration::from_secs(78),
+        ))
+        .await;
+        let played_b = reader_b_handle
+            .await
+            .context("Reader B task join")?
+            .context("Reader B paced playback")?;
+        verified = verified && played_b.verified && played_b.bytes_read > 0;
+
+        let t_resume = Instant::now();
+        let mut resume_ttfb_ms = None;
+        let mut resume_read = 0usize;
+        while resume_read < swarm.piece_len {
+            let chunk = tokio::time::timeout(Duration::from_secs(30), resp_a.chunk())
+                .await
+                .context("Reader A resume 4 MiB timeout")??
+                .context("Reader A unexpected EOF on resume")?;
+            if resume_ttfb_ms.is_none() {
+                resume_ttfb_ms = Some(t_resume.elapsed().as_secs_f64() * 1000.0);
+            }
+            expected_buf.resize(chunk.len(), 0);
+            deterministic_pattern_chunk(read_a + resume_read, &mut expected_buf);
+            if chunk.as_ref() != expected_buf.as_slice() {
+                verified = false;
+            }
+            resume_read += chunk.len();
+        }
+        let resume_4mib_ms = t_resume.elapsed().as_secs_f64() * 1000.0;
+        drop(resp_a);
+
+        Ok::<PauseTestReport, anyhow::Error>(PauseTestReport {
+            readers_after_65s,
+            resume_ttfb_ms: resume_ttfb_ms.unwrap_or(resume_4mib_ms),
+            resume_4mib_ms,
+            verified,
+        })
+    }
+    .await;
+    if result.is_err()
+        && let Ok(log_txt) = std::fs::read_to_string(ws.path.join("server.log"))
+    {
+        let tail: String = log_txt
+            .lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!(
+            "=== {label} swarm-pause server.log tail ===\n{tail}\n==============================="
+        );
+    }
+    child.shutdown_and_wait();
+    result
+}
+
 async fn run_suite_for_binary(
     label: &str,
     bin_path: &Path,
@@ -2361,6 +2549,7 @@ async fn run_swarm_for_binary(
     seed: u64,
     playback_secs: u64,
     iterations: usize,
+    pause_test: bool,
 ) -> anyhow::Result<SwarmBinaryReport> {
     println!(
         "\n=== Swarm benchmarking {label} ({}) ===",
@@ -2437,6 +2626,18 @@ async fn run_swarm_for_binary(
         }
     }
 
+    let pause_report = if pause_test {
+        let swarm = start_swarm(seed).await?;
+        let pr = run_swarm_pause_phase(client, bin_path, label, &swarm).await?;
+        println!(
+            "    PAUSE TEST: readers_at_65s={} resume_ttfb={:.0}ms resume_4mib={:.0}ms verified={}",
+            pr.readers_after_65s, pr.resume_ttfb_ms, pr.resume_4mib_ms, pr.verified
+        );
+        Some(pr)
+    } else {
+        None
+    };
+
     Ok(SwarmBinaryReport {
         label: label.to_owned(),
         version,
@@ -2445,6 +2646,7 @@ async fn run_swarm_for_binary(
         tv_iters,
         tv_preloads,
         desktop_preloads,
+        pause_report,
     })
 }
 
@@ -2614,6 +2816,16 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
                 let ok = r.tv_iters.iter().all(|i| i.verified)
                     && r.tv_preloads.iter().all(|p| p.verified);
                 ok.to_string()
+            }),
+        ),
+        (
+            "Idle-park pause test (70s)",
+            Box::new(|r| match &r.pause_report {
+                Some(p) => format!(
+                    "readers@65s={} resume={:.0}/{:.0} ms verified={}",
+                    p.readers_after_65s, p.resume_ttfb_ms, p.resume_4mib_ms, p.verified
+                ),
+                None => "skipped".to_owned(),
             }),
         ),
     ];
@@ -2942,6 +3154,7 @@ async fn main() -> anyhow::Result<()> {
                 args.swarm_seed,
                 args.swarm_playback_secs,
                 args.swarm_iterations,
+                args.pause_test,
             )
             .await?;
             reports.push(report);

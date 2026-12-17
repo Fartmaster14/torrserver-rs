@@ -3,7 +3,7 @@ use std::{
     io::SeekFrom,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
     time::Instant,
@@ -27,6 +27,33 @@ static NEXT_STREAM_ID: AtomicUsize = AtomicUsize::new(1);
 // 32 mb lookahead by default.
 const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 
+pub(crate) const IDLE_READER_PARK_TIMEOUT_MS: u64 = 60_000;
+const POLL_TOUCH_INTERVAL_MS: u64 = 5_000;
+const PARK_CHECK_INTERVAL_MS: u64 = 1_000;
+
+pub(crate) struct StreamActivity {
+    last_poll_ms: AtomicU64,
+    pub(crate) parked: AtomicBool,
+    /// Outermost per-stream lock serializing `on_stream_event` calls between
+    /// `park_idle_streams`, `FileStream::resume_if_parked`, `advance`, `set_position`, and `Drop`.
+    /// NEVER acquire while holding `DashMap` guards, `TorrentStateLive::_locked`, `peers`, or `TorrRamCache`.
+    pub(crate) storage_sync_lock: parking_lot::Mutex<()>,
+}
+
+impl StreamActivity {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            last_poll_ms: AtomicU64::new(now_ms),
+            parked: AtomicBool::new(false),
+            storage_sync_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn is_parked(&self) -> bool {
+        self.parked.load(Ordering::Acquire)
+    }
+}
+
 struct StreamState {
     file_id: usize,
     file_len: u64,
@@ -37,6 +64,7 @@ struct StreamState {
     allow_dirty: bool,
     waiting_dirty: bool,
     waker: Option<Waker>,
+    activity: Arc<StreamActivity>,
 }
 
 impl StreamState {
@@ -65,6 +93,7 @@ impl StreamState {
 pub(crate) struct TorrentStreams {
     streams: DashMap<StreamId, StreamState>,
     dirty_waiters: AtomicUsize,
+    last_park_check_ms: AtomicU64,
 }
 
 impl TorrentStreams {
@@ -79,7 +108,7 @@ impl TorrentStreams {
     pub(crate) fn head_chunk_offset(&self, lengths: &Lengths) -> Option<(ValidPieceIndex, u32)> {
         self.streams
             .iter()
-            .filter(|s| s.value().allow_dirty)
+            .filter(|s| s.value().allow_dirty && !s.value().activity.is_parked())
             .max_by_key(|s| *s.key())
             .and_then(|s| s.value().current_piece(lengths))
             .map(|cur| {
@@ -88,6 +117,58 @@ impl TorrentStreams {
                     cur.piece_offset / librqbit_core::constants::CHUNK_SIZE,
                 )
             })
+    }
+
+    pub(crate) fn should_check_idle_streams(&self, now_ms: u64) -> bool {
+        let prev = self.last_park_check_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < PARK_CHECK_INTERVAL_MS {
+            return false;
+        }
+        self.last_park_check_ms
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(crate) fn is_stream_parkable(
+        &self,
+        stream_id: StreamId,
+        now_ms: u64,
+        idle_timeout_ms: u64,
+    ) -> bool {
+        if self.streams.len() <= 1 {
+            return false;
+        }
+        self.streams.get(&stream_id).is_some_and(|s| {
+            let vm = s.value();
+            vm.waker.is_none()
+                && now_ms.saturating_sub(vm.activity.last_poll_ms.load(Ordering::SeqCst))
+                    >= idle_timeout_ms
+        })
+    }
+
+    pub(crate) fn collect_parkable_streams(
+        &self,
+        now_ms: u64,
+        idle_timeout_ms: u64,
+    ) -> Vec<(StreamId, usize, Arc<StreamActivity>)> {
+        if self.streams.len() <= 1 {
+            return Vec::new();
+        }
+        self.streams
+            .iter()
+            .filter_map(|s| {
+                let vm = s.value();
+                if !vm.activity.is_parked()
+                    && vm.waker.is_none()
+                    && now_ms.saturating_sub(vm.activity.last_poll_ms.load(Ordering::Acquire))
+                        >= idle_timeout_ms
+                {
+                    Some((*s.key(), vm.file_id, Arc::clone(&vm.activity)))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn clear_waiting_dirty(&self, vm: &mut StreamState) {
@@ -150,6 +231,7 @@ impl TorrentStreams {
         let mut entries: Vec<_> = self
             .streams
             .iter()
+            .filter(|s| !s.value().activity.is_parked())
             .map(|s| (*s.key(), s.value().queue(lengths)))
             .collect();
 
@@ -238,6 +320,8 @@ pub struct FileStream {
     lookahead_bytes: u64,
     pub max_end: Option<u64>,
     allow_dirty: bool,
+    activity: Arc<StreamActivity>,
+    last_poll_sync_ms: u64,
 
     // file params
     file_len: u64,
@@ -296,6 +380,15 @@ impl AsyncRead for FileStream {
         );
         if bytes_to_read == 0 {
             return Poll::Ready(Ok(()));
+        }
+
+        let now_ms = super::live::peer::stats::atomic::monotonic_now_ms();
+        if now_ms.saturating_sub(self.last_poll_sync_ms) >= POLL_TOUCH_INTERVAL_MS {
+            self.activity.last_poll_ms.store(now_ms, Ordering::SeqCst);
+            self.last_poll_sync_ms = now_ms;
+        }
+        if self.activity.parked.load(Ordering::SeqCst) {
+            self.resume_if_parked(now_ms);
         }
 
         let start = Instant::now();
@@ -397,10 +490,12 @@ impl AsyncRead for FileStream {
 
         let (read_len, read_outcome) = match attempt {
             ReadAttempt::NotHave => {
+                self.touch_before_pending();
                 debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
                 return Poll::Pending;
             }
             ReadAttempt::DirtyPending => {
+                self.touch_before_pending();
                 trace!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, dirty");
                 return Poll::Pending;
             }
@@ -431,6 +526,7 @@ impl AsyncRead for FileStream {
 
         if let Err(err) = read_outcome {
             if self.torrent.live().is_some() {
+                self.touch_before_pending();
                 debug!(
                     stream_id = self.stream_id,
                     piece_id = %current.id,
@@ -495,9 +591,11 @@ impl AsyncSeek for FileStream {
 
 impl Drop for FileStream {
     fn drop(&mut self) {
+        self.streams.drop_stream(self.stream_id);
+        let _sync = self.activity.storage_sync_lock.lock();
         self.torrent
             .notify_storage_stream_event(self.stream_id, self.file_id, None);
-        self.streams.drop_stream(self.stream_id);
+        drop(_sync);
         self.torrent.notify_stream_seek();
     }
 }
@@ -638,6 +736,8 @@ impl ManagedTorrent {
         let clamped_start = start_pos.min(eff_end);
         let initial_window = eff_end.saturating_sub(clamped_start).min(eff_lookahead);
         let streams = self.streams()?;
+        let now_ms = super::live::peer::stats::atomic::monotonic_now_ms();
+        let activity = Arc::new(StreamActivity::new(now_ms));
         let s = FileStream {
             stream_id,
             streams: streams.clone(),
@@ -646,6 +746,8 @@ impl ManagedTorrent {
             lookahead_bytes: eff_lookahead,
             max_end,
             allow_dirty,
+            activity: Arc::clone(&activity),
+            last_poll_sync_ms: now_ms,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -662,6 +764,7 @@ impl ManagedTorrent {
                 allow_dirty,
                 waiting_dirty: false,
                 waker: None,
+                activity,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
             },
@@ -696,6 +799,30 @@ impl FileStream {
         Some((pos, eff_lookahead))
     }
 
+    fn resume_if_parked(&mut self, now_ms: u64) {
+        let _sync = self.activity.storage_sync_lock.lock();
+        self.activity.last_poll_ms.store(now_ms, Ordering::SeqCst);
+        self.last_poll_sync_ms = now_ms;
+        if self.activity.parked.swap(false, Ordering::AcqRel) {
+            self.torrent.notify_storage_stream_event(
+                self.stream_id,
+                self.file_id,
+                self.effective_lookahead_at(self.position),
+            );
+            drop(_sync);
+            self.torrent.wake_downloaders();
+        }
+    }
+
+    fn touch_before_pending(&mut self) {
+        let now_ms = super::live::peer::stats::atomic::monotonic_now_ms();
+        self.activity.last_poll_ms.store(now_ms, Ordering::SeqCst);
+        self.last_poll_sync_ms = now_ms;
+        if self.activity.parked.load(Ordering::SeqCst) {
+            self.resume_if_parked(now_ms);
+        }
+    }
+
     fn advance(&mut self, diff: u64) {
         let prev_pos = self.position;
         let new_pos = prev_pos + diff;
@@ -708,23 +835,32 @@ impl FileStream {
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
             let vm = entry.value_mut();
             vm.position = new_pos;
+            vm.waker = None;
             self.streams.clear_waiting_dirty(vm);
         }
         if crossed_piece || hit_bound {
+            let _sync = self.activity.storage_sync_lock.lock();
             self.torrent.notify_storage_stream_event(
                 self.stream_id,
                 self.file_id,
                 self.effective_lookahead_at(new_pos),
             );
+            drop(_sync);
             self.torrent.wake_downloaders();
         }
     }
 
     fn set_position(&mut self, new_pos: u64) {
+        let _sync = self.activity.storage_sync_lock.lock();
+        let now_ms = super::live::peer::stats::atomic::monotonic_now_ms();
+        self.activity.last_poll_ms.store(now_ms, Ordering::SeqCst);
+        self.last_poll_sync_ms = now_ms;
+        self.activity.parked.store(false, Ordering::Release);
         self.position = new_pos;
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
             let vm = entry.value_mut();
             vm.position = new_pos;
+            vm.waker = None;
             self.streams.clear_waiting_dirty(vm);
         }
         self.torrent.notify_storage_stream_event(
@@ -732,6 +868,7 @@ impl FileStream {
             self.file_id,
             self.effective_lookahead_at(new_pos),
         );
+        drop(_sync);
         self.torrent.notify_stream_seek();
     }
 
@@ -767,6 +904,7 @@ mod tests {
                     allow_dirty: false,
                     waiting_dirty: false,
                     waker: None,
+                    activity: Arc::new(StreamActivity::new(0)),
                 },
             );
         }
@@ -800,6 +938,7 @@ mod tests {
                 allow_dirty: true,
                 waiting_dirty: false,
                 waker: None,
+                activity: Arc::new(StreamActivity::new(0)),
             },
         );
         // Stream 20: allow_dirty = false (higher id, must be ignored)
@@ -815,6 +954,7 @@ mod tests {
                 allow_dirty: false,
                 waiting_dirty: false,
                 waker: None,
+                activity: Arc::new(StreamActivity::new(0)),
             },
         );
 
@@ -835,6 +975,7 @@ mod tests {
                 allow_dirty: true,
                 waiting_dirty: false,
                 waker: None,
+                activity: Arc::new(StreamActivity::new(0)),
             },
         );
         let (p2, c2) = streams.head_chunk_offset(&lengths).expect("head chunk 2");
@@ -866,6 +1007,7 @@ mod tests {
                 allow_dirty: true,
                 waiting_dirty: false,
                 waker: None,
+                activity: Arc::new(StreamActivity::new(0)),
             },
         );
 
@@ -904,5 +1046,134 @@ mod tests {
         assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 1);
         streams.drop_stream(1);
         assert_eq!(streams.dirty_waiters.load(Ordering::Acquire), 0);
+    }
+
+    fn make_test_stream_state(
+        total_len: u64,
+        position: u64,
+        allow_dirty: bool,
+        waker: Option<Waker>,
+        last_poll_ms: u64,
+    ) -> StreamState {
+        StreamState {
+            file_id: 0,
+            file_len: total_len,
+            file_abs_offset: 0,
+            position,
+            lookahead_bytes: 16 * 1024 * 1024,
+            max_end: None,
+            allow_dirty,
+            waiting_dirty: false,
+            waker,
+            activity: Arc::new(StreamActivity::new(last_poll_ms)),
+        }
+    }
+
+    #[test]
+    fn idle_parking_skips_single_stream_and_in_flight_waker() {
+        let total_len = 64 * 1024 * 1024u64;
+        let streams = TorrentStreams::default();
+        let now_ms = 100_000u64;
+
+        // (a) Single stream idle > 60s must never be collected.
+        streams.streams.insert(
+            1,
+            make_test_stream_state(total_len, 0, true, None, now_ms - 70_000),
+        );
+        assert!(
+            streams
+                .collect_parkable_streams(now_ms, IDLE_READER_PARK_TIMEOUT_MS)
+                .is_empty()
+        );
+        assert!(!streams.is_stream_parkable(1, now_ms, IDLE_READER_PARK_TIMEOUT_MS));
+
+        // (b) Two streams: stream 1 has waker = Some(...) and idle > 60s -> NOT parkable.
+        if let Some(mut s1) = streams.streams.get_mut(&1) {
+            s1.waker = Some(std::task::Waker::noop().clone());
+        }
+        streams.streams.insert(
+            2,
+            make_test_stream_state(total_len, 16 * 1024 * 1024, true, None, now_ms - 1_000),
+        );
+        assert!(
+            streams
+                .collect_parkable_streams(now_ms, IDLE_READER_PARK_TIMEOUT_MS)
+                .is_empty()
+        );
+        assert!(!streams.is_stream_parkable(1, now_ms, IDLE_READER_PARK_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn idle_parking_excludes_parked_stream_from_priorities_and_head_chunk() {
+        let total_len = 64 * 1024 * 1024u64;
+        let lengths = Lengths::new(total_len, 4 * 1024 * 1024).expect("lengths");
+        let streams = TorrentStreams::default();
+        let now_ms = 100_000u64;
+
+        // Older active stream at piece 1, chunk 2.
+        streams.streams.insert(
+            10,
+            make_test_stream_state(
+                total_len,
+                4 * 1024 * 1024 + 2 * 16 * 1024,
+                true,
+                None,
+                now_ms - 1_000,
+            ),
+        );
+        // Newer idle stream (> 60s) at piece 10, chunk 4 (outside stream 10's lookahead).
+        streams.streams.insert(
+            20,
+            make_test_stream_state(
+                total_len,
+                10 * 4 * 1024 * 1024 + 4 * 16 * 1024,
+                true,
+                None,
+                now_ms - 70_000,
+            ),
+        );
+
+        // Before parking, newer stream 20 wins head_chunk_offset and leads iter_next_pieces.
+        assert_eq!(
+            streams.head_chunk_offset(&lengths).map(|(p, c)| (p.get(), c)),
+            Some((10, 4))
+        );
+        assert_eq!(
+            streams.iter_next_pieces(&lengths).next().map(|p| p.get()),
+            Some(10)
+        );
+
+        let candidates = streams.collect_parkable_streams(now_ms, IDLE_READER_PARK_TIMEOUT_MS);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, 20);
+
+        // Mark stream 20 parked -> both iter_next_pieces and head_chunk_offset skip it.
+        candidates[0].2.parked.store(true, Ordering::Release);
+        assert_eq!(
+            streams.head_chunk_offset(&lengths).map(|(p, c)| (p.get(), c)),
+            Some((1, 2))
+        );
+        let pieces: Vec<u32> = streams.iter_next_pieces(&lengths).map(|p| p.get()).collect();
+        assert!(!pieces.contains(&10));
+        assert_eq!(pieces.first().copied(), Some(1));
+
+        // Unparking restores stream 20.
+        candidates[0].2.parked.store(false, Ordering::Release);
+        assert_eq!(
+            streams.head_chunk_offset(&lengths).map(|(p, c)| (p.get(), c)),
+            Some((10, 4))
+        );
+        assert_eq!(
+            streams.iter_next_pieces(&lengths).next().map(|p| p.get()),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn idle_park_check_throttle_fires_once_per_interval() {
+        let streams = TorrentStreams::default();
+        assert!(streams.should_check_idle_streams(1_000));
+        assert!(!streams.should_check_idle_streams(1_500));
+        assert!(streams.should_check_idle_streams(2_000));
     }
 }

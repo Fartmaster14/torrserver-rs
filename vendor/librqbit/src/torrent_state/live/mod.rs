@@ -937,6 +937,30 @@ impl TorrentStateLive {
         self.new_pieces_notify.notify_waiters();
     }
 
+    fn park_idle_streams(&self) {
+        let now_ms = peer::stats::atomic::monotonic_now_ms();
+        if !self.streams.should_check_idle_streams(now_ms) {
+            return;
+        }
+        let candidates = self.streams.collect_parkable_streams(
+            now_ms,
+            super::streaming::IDLE_READER_PARK_TIMEOUT_MS,
+        );
+        for (stream_id, file_id, activity) in candidates {
+            let _sync = activity.storage_sync_lock.lock();
+            activity.parked.store(true, Ordering::SeqCst);
+            if !self.streams.is_stream_parkable(
+                stream_id,
+                now_ms,
+                super::streaming::IDLE_READER_PARK_TIMEOUT_MS,
+            ) {
+                activity.parked.store(false, Ordering::Release);
+                continue;
+            }
+            self.files.on_stream_event(stream_id, file_id, None);
+        }
+    }
+
     fn prune_abandoned_inflight_pieces(&self) {
         let keep_inflight = |p: ValidPieceIndex, _age: Duration| {
             self.files.is_piece_active_window(p)
@@ -1811,6 +1835,7 @@ impl PeerHandler {
 
         // Release stale in-flight pieces from prior seek positions before reserving new chunks
         // so rapid seeking doesn't saturate the in-flight limit or peer pipelines.
+        self.state.park_idle_streams();
         self.state.prune_abandoned_inflight_pieces();
 
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
