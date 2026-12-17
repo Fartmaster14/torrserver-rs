@@ -287,6 +287,7 @@ pub(crate) struct LivePeerState {
 
     pub connection_kind: ConnectionKind,
     pub handshake_at: Instant,
+    pub is_probe: bool,
 }
 
 impl LivePeerState {
@@ -309,6 +310,7 @@ impl LivePeerState {
             tx,
             connection_kind,
             handshake_at: Instant::now(),
+            is_probe: false,
         }
     }
 

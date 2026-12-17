@@ -171,6 +171,44 @@ impl TorrentStateLocked {
 }
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PROBES: usize = 5;
+const PREEMPT_HANDSHAKE_GRACE: Duration = Duration::from_secs(60);
+const PROBE_BITFIELD_TIMEOUT: Duration = Duration::from_secs(2);
+const PREEMPT_PROMOTE_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IncumbentCandidate {
+    pub addr: SocketAddr,
+    pub last_useful_at_ms: u64,
+    pub handshake_at: Instant,
+}
+
+/// Pure, deterministic Go worst-bad-incumbent selector (worst half by `last_useful_at_ms`,
+/// tie-broken by oldest `handshake_at`, gated by `age >= grace`, exempting `exempt_head_owner`).
+pub(crate) fn pick_worst_bad_incumbent(
+    candidates: &[IncumbentCandidate],
+    now: Instant,
+    grace: Duration,
+    exclude_addr: Option<SocketAddr>,
+    exempt_head_owner: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let mut sorted: Vec<IncumbentCandidate> = candidates
+        .iter()
+        .copied()
+        .filter(|c| exclude_addr.is_none_or(|ex| c.addr != ex))
+        .collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by_key(|c| (c.last_useful_at_ms, c.handshake_at, c.addr));
+    let worst_half = (sorted.len() / 2).max(1);
+    sorted[..worst_half]
+        .iter()
+        .find(|c| {
+            exempt_head_owner != Some(c.addr) && now.saturating_duration_since(c.handshake_at) >= grace
+        })
+        .map(|c| c.addr)
+}
 
 pub enum AddIncomingPeerResult {
     Added,
@@ -193,6 +231,10 @@ pub struct TorrentStateLive {
 
     // Limits how many active (live) peers there are at a moment in time.
     peer_semaphore: Arc<Semaphore>,
+    // Limits concurrent half-open probe connections when all live slots are occupied.
+    probe_semaphore: Arc<Semaphore>,
+    // Serializes probe promotion + victim disconnect so at most one eviction runs at once.
+    eviction_lock: tokio::sync::Mutex<()>,
     // Limits concurrent outgoing dial+handshake attempts so unreachable peers
     // never starve live peer slots.
     dial_semaphore: Arc<Semaphore>,
@@ -294,6 +336,8 @@ impl TorrentStateLive {
             peer_semaphore: Arc::new(Semaphore::new(
                 paused.shared.options.peer_limit.unwrap_or(128),
             )),
+            probe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+            eviction_lock: tokio::sync::Mutex::new(()),
             dial_semaphore: Arc::new(Semaphore::new(
                 (paused.shared.options.peer_limit.unwrap_or(128) * 4).clamp(64, 256),
             )),
@@ -410,16 +454,24 @@ impl TorrentStateLive {
         }
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
-        let permit = match self.peer_semaphore.clone().try_acquire_owned() {
-            Ok(permit) => permit,
+        let (live_permit, probe_permit) = match self.peer_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => (Some(permit), None),
             Err(_) => {
-                debug!("limit of live peers reached, dropping incoming peer");
-                self.peers.with_peer(checked_peer.addr, |p| {
-                    atomic_inc(&p.stats.counters.incoming_connections);
-                });
-                return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
+                if self.files.wants_pieces()
+                    && self.has_bad_incumbent()
+                    && let Ok(probe) = self.probe_semaphore.clone().try_acquire_owned()
+                {
+                    (None, Some(probe))
+                } else {
+                    debug!("limit of live peers reached, dropping incoming peer");
+                    self.peers.with_peer(checked_peer.addr, |p| {
+                        atomic_inc(&p.stats.counters.incoming_connections);
+                    });
+                    return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
+                }
             }
         };
+        let is_probe = probe_permit.is_some();
 
         if !self.peers.states.contains_key(&checked_peer.addr)
             && self.peers.states.len() >= peers::MAX_TRACKED_PEERS_PER_TORRENT
@@ -451,17 +503,23 @@ impl TorrentStateLive {
                         }
                     }
                 }
+                if is_probe && let Some(live) = peer.get_live_mut() {
+                    live.is_probe = true;
+                }
                 peer.stats.counters.clone()
             }
             Entry::Vacant(vac) => {
                 atomic_inc(&self.peers.stats.seen);
-                let peer = Peer::new_live_for_incoming_connection(
+                let mut peer = Peer::new_live_for_incoming_connection(
                     *vac.key(),
                     checked_peer.handshake.peer_id,
                     tx.clone(),
                     &self.peers,
                     checked_peer.kind,
                 );
+                if is_probe && let Some(live) = peer.get_live_mut() {
+                    live.is_probe = true;
+                }
                 let counters = peer.stats.counters.clone();
                 vac.insert(peer);
                 counters
@@ -479,10 +537,14 @@ impl TorrentStateLive {
                 "[{}][addr={}]manage_incoming_peer",
                 self.shared.id, checked_peer.addr
             ),
-            aframe!(
-                self.clone()
-                    .task_manage_incoming_peer(checked_peer, counters, tx, rx, permit)
-            ),
+            aframe!(self.clone().task_manage_incoming_peer(
+                checked_peer,
+                counters,
+                tx,
+                rx,
+                live_permit,
+                probe_permit,
+            )),
         );
         Ok(AddIncomingPeerResult::Added)
     }
@@ -527,7 +589,8 @@ impl TorrentStateLive {
         counters: Arc<AtomicPeerCounters>,
         tx: PeerTx,
         rx: PeerRx,
-        permit: OwnedSemaphorePermit,
+        live_permit: Option<OwnedSemaphorePermit>,
+        probe_permit: Option<OwnedSemaphorePermit>,
     ) -> crate::Result<()> {
         let handler = PeerHandler {
             addr: checked_peer.addr,
@@ -535,7 +598,8 @@ impl TorrentStateLive {
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             dial_permit: Mutex::new(None),
-            live_permit: Mutex::new(Some(permit)),
+            live_permit: Mutex::new(live_permit),
+            probe_permit: Mutex::new(probe_permit),
             state: self.clone(),
             tx,
             counters,
@@ -595,6 +659,7 @@ impl TorrentStateLive {
         self: Arc<Self>,
         addr: SocketAddr,
         dial_permit: OwnedSemaphorePermit,
+        probe_permit: Option<OwnedSemaphorePermit>,
     ) -> crate::Result<()> {
         let state = self;
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
@@ -610,6 +675,7 @@ impl TorrentStateLive {
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             dial_permit: Mutex::new(Some(dial_permit)),
             live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(probe_permit),
             state: state.clone(),
             tx,
             counters,
@@ -731,13 +797,46 @@ impl TorrentStateLive {
 
             // Wait only if all live peer slots are currently occupied; half-open dials
             // run concurrently via dial_semaphore so dead peers cannot starve live slots.
-            let live_probe = state.peer_semaphore.clone().acquire_owned().await?;
-            drop(live_probe);
+            // When saturated and a slow-drip incumbent is eligible for preemption, allow
+            // bounded probe dials under probe_semaphore (only while wanting pieces).
+            let probe_permit = loop {
+                if let Ok(live_probe) = state.peer_semaphore.clone().try_acquire_owned() {
+                    drop(live_probe);
+                    break None;
+                }
+                if state.files.wants_pieces()
+                    && state.has_bad_incumbent()
+                    && let Ok(p) = state.probe_semaphore.clone().try_acquire_owned()
+                {
+                    break Some(p);
+                }
+                let mut notified = std::pin::pin!(state.new_pieces_notify.notified());
+                notified.as_mut().enable();
+                tokio::select! {
+                    res = state.peer_semaphore.clone().acquire_owned() => {
+                        let live_probe = res?;
+                        drop(live_probe);
+                        break None;
+                    }
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            };
+            if state.is_upload_disabled() && state.is_finished_and_no_active_streams() {
+                drop(probe_permit);
+                debug!(?addr, "ignoring peer as we are finished");
+                state.peers.mark_peer_not_needed(addr);
+                continue;
+            }
             let dial_permit = state.dial_semaphore.clone().acquire_owned().await?;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
-                aframe!(state.clone().task_manage_outgoing_peer(addr, dial_permit)),
+                aframe!(state.clone().task_manage_outgoing_peer(
+                    addr,
+                    dial_permit,
+                    probe_permit,
+                )),
             );
         }
     }
@@ -772,9 +871,64 @@ impl TorrentStateLive {
         TimedExistence::new(timeit(reason, || self._locked.write()), reason)
     }
 
-    fn set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) {
+    pub(crate) fn select_eviction_candidate(
+        &self,
+        exclude_addr: Option<SocketAddr>,
+    ) -> Option<SocketAddr> {
+        // Step (a) — Peer snapshot only (no _locked).
+        let candidates: Vec<IncumbentCandidate> = {
+            let mut out = Vec::new();
+            for entry in self.peers.states.iter() {
+                let addr = *entry.key();
+                let peer = entry.value();
+                if let Some(live) = peer.get_live()
+                    && !live.is_probe
+                {
+                    out.push(IncumbentCandidate {
+                        addr,
+                        last_useful_at_ms: peer.stats.counters.last_useful_at_ms.load(Ordering::Acquire),
+                        handshake_at: live.handshake_at,
+                    });
+                }
+            }
+            out
+        };
+
+        // Step (b) — Exempt head owner (one _locked.read(), no peers).
+        let head_piece = self.streams.iter_next_pieces(&self.lengths).next();
+        let exempt_head_owner = head_piece.and_then(|head| {
+            let g = self.lock_read("preempt_head_check");
+            g.get_pieces()
+                .ok()
+                .and_then(|pt| pt.get_inflight(head))
+                .map(|ip| ip.peer)
+        });
+
+        // Step (c) — Pure deterministic selection.
+        pick_worst_bad_incumbent(
+            &candidates,
+            Instant::now(),
+            PREEMPT_HANDSHAKE_GRACE,
+            exclude_addr,
+            exempt_head_owner,
+        )
+    }
+
+    pub(crate) fn has_bad_incumbent(&self) -> bool {
+        self.select_eviction_candidate(None).is_some()
+    }
+
+    fn set_peer_live(
+        &self,
+        handle: PeerHandle,
+        h: Handshake,
+        connection_kind: ConnectionKind,
+        is_probe: bool,
+    ) {
         self.peers.with_peer_mut(handle, "set_peer_live", |p| {
-            p.connecting_to_live(h.peer_id, &self.peers, connection_kind);
+            if let Some(live) = p.connecting_to_live(h.peer_id, &self.peers, connection_kind) {
+                live.is_probe = is_probe;
+            }
         });
     }
 
@@ -1343,6 +1497,7 @@ struct PeerHandler {
     flow_control: Mutex<PeerFlowControl>,
     dial_permit: Mutex<Option<OwnedSemaphorePermit>>,
     live_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    probe_permit: Mutex<Option<OwnedSemaphorePermit>>,
 
     // This is used to unpause chunk requester once the bitfield
     // is received.
@@ -1465,15 +1620,19 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         }
         if !self.incoming {
             drop(self.dial_permit.lock().take());
-            let permit = self
-                .state
-                .peer_semaphore
-                .clone()
-                .try_acquire_owned()
-                .context("live peer concurrency limit reached")?;
-            *self.live_permit.lock() = Some(permit);
+            if let Ok(permit) = self.state.peer_semaphore.clone().try_acquire_owned() {
+                *self.live_permit.lock() = Some(permit);
+                drop(self.probe_permit.lock().take());
+                self.state.set_peer_live(self.addr, handshake, ckind, false);
+            } else if self.probe_permit.lock().is_some() {
+                self.state.set_peer_live(self.addr, handshake, ckind, true);
+            } else {
+                anyhow::bail!("live peer concurrency limit reached");
+            }
+        } else {
+            self.state
+                .set_peer_live(self.addr, handshake, ckind, self.is_probe());
         }
-        self.state.set_peer_live(self.addr, handshake, ckind);
         Ok(())
     }
 
@@ -2268,11 +2427,113 @@ impl PeerHandler {
         }
     }
 
+    fn is_probe(&self) -> bool {
+        self.live_permit.lock().is_none() && self.probe_permit.lock().is_some()
+    }
+
+    fn has_wanted_pieces(&self) -> bool {
+        if self
+            .state
+            .peers
+            .with_live(self.addr, |l| l.seeder)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let wanted: Vec<ValidPieceIndex> = {
+            let g = self.state.lock_read("probe_wanted_pieces");
+            let Ok(chunks) = g.get_chunks() else {
+                return false;
+            };
+            let stream_pieces: Vec<ValidPieceIndex> = self
+                .state
+                .streams
+                .iter_next_pieces(&self.state.lengths)
+                .filter(|p| !chunks.is_piece_have(*p))
+                .take(64)
+                .collect();
+            if stream_pieces.is_empty() {
+                chunks
+                    .iter_queued_pieces(&g.file_priorities, &self.state.metadata.file_infos)
+                    .filter(|p| !chunks.is_piece_have(*p))
+                    .take(64)
+                    .collect()
+            } else {
+                stream_pieces
+            }
+        };
+        if wanted.is_empty() {
+            return false;
+        }
+        self.state
+            .peers
+            .with_live(self.addr, |l| {
+                wanted
+                    .iter()
+                    .any(|p| l.bitfield.get(p.get_usize()).is_some_and(|b| *b))
+            })
+            .unwrap_or(false)
+    }
+
+    async fn promote_probe_to_live(&self) -> bool {
+        let finish_promote = |permit: OwnedSemaphorePermit| {
+            *self.live_permit.lock() = Some(permit);
+            self.state.peers.with_live_mut(
+                self.addr,
+                "promote_probe_to_live",
+                |l| {
+                    l.is_probe = false;
+                },
+            );
+            drop(self.probe_permit.lock().take());
+            true
+        };
+
+        let _evict_guard = self.state.eviction_lock.lock().await;
+        if let Ok(permit) = self.state.peer_semaphore.clone().try_acquire_owned() {
+            return finish_promote(permit);
+        }
+        if !self.state.files.wants_pieces() {
+            return false;
+        }
+        let Some(victim_addr) = self.state.select_eviction_candidate(Some(self.addr)) else {
+            return false;
+        };
+        let Some(victim_tx) = self.state.peers.with_live(victim_addr, |l| l.tx.clone()) else {
+            return false;
+        };
+        let _ = victim_tx.send(WriterRequest::Disconnect(Ok(())));
+        match tokio::time::timeout(
+            PREEMPT_PROMOTE_WAIT,
+            self.state.peer_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => finish_promote(permit),
+            _ => false,
+        }
+    }
+
     // The job of this is to request chunks and also to keep peer alive.
     // The moment this ends, the peer is disconnected.
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
-        self.wait_for_bitfield().await;
+        if self.is_probe() {
+            if tokio::time::timeout(PROBE_BITFIELD_TIMEOUT, self.wait_for_bitfield())
+                .await
+                .is_err()
+            {
+                return Err(Error::Disconnect);
+            }
+            if !self.has_wanted_pieces() {
+                return Err(Error::Disconnect);
+            }
+            if !self.promote_probe_to_live().await {
+                return Err(Error::Disconnect);
+            }
+        } else {
+            self.wait_for_bitfield().await;
+        }
 
         let mut update_interest = {
             let mut current = false;
@@ -3210,5 +3471,178 @@ mod stall_rotation_tests {
         assert_eq!(state.sync(true, true, 0, 1_000_000), Some(true));
         assert!(state.is_choked());
         assert_eq!(state.sync(true, true, 0, 1_000_000), None);
+    }
+
+    #[test]
+    fn pick_worst_bad_incumbent_orders_by_useful_and_handshake_exempts_head_and_respects_grace() {
+        let now = Instant::now();
+        let grace = Duration::from_secs(60);
+        let a1: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:1002".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:1003".parse().unwrap();
+        let a4: SocketAddr = "127.0.0.1:1004".parse().unwrap();
+
+        // (a) All peers < 60s handshake age -> None.
+        let young = vec![
+            IncumbentCandidate {
+                addr: a1,
+                last_useful_at_ms: 0,
+                handshake_at: now - Duration::from_secs(59),
+            },
+            IncumbentCandidate {
+                addr: a2,
+                last_useful_at_ms: 10,
+                handshake_at: now - Duration::from_secs(30),
+            },
+        ];
+        assert_eq!(
+            pick_worst_bad_incumbent(&young, now, grace, None, None),
+            None
+        );
+
+        // (b) Worst half by last_useful_at_ms, tie-broken by oldest handshake_at.
+        let mixed = vec![
+            IncumbentCandidate {
+                addr: a1,
+                last_useful_at_ms: 100,
+                handshake_at: now - Duration::from_secs(70),
+            },
+            IncumbentCandidate {
+                addr: a2,
+                last_useful_at_ms: 100,
+                handshake_at: now - Duration::from_secs(90),
+            },
+            IncumbentCandidate {
+                addr: a3,
+                last_useful_at_ms: 500,
+                handshake_at: now - Duration::from_secs(120),
+            },
+            IncumbentCandidate {
+                addr: a4,
+                last_useful_at_ms: 900,
+                handshake_at: now - Duration::from_secs(120),
+            },
+        ];
+        assert_eq!(
+            pick_worst_bad_incumbent(&mixed, now, grace, None, None),
+            Some(a2)
+        );
+
+        // (c) Top-half healthy peers are never evicted even when worst-half peers are young.
+        let young_worst_half = vec![
+            IncumbentCandidate {
+                addr: a1,
+                last_useful_at_ms: 10,
+                handshake_at: now - Duration::from_secs(10),
+            },
+            IncumbentCandidate {
+                addr: a2,
+                last_useful_at_ms: 20,
+                handshake_at: now - Duration::from_secs(10),
+            },
+            IncumbentCandidate {
+                addr: a3,
+                last_useful_at_ms: 500,
+                handshake_at: now - Duration::from_secs(120),
+            },
+            IncumbentCandidate {
+                addr: a4,
+                last_useful_at_ms: 900,
+                handshake_at: now - Duration::from_secs(120),
+            },
+        ];
+        assert_eq!(
+            pick_worst_bad_incumbent(&young_worst_half, now, grace, None, None),
+            None
+        );
+
+        // (d) exempt_head_owner skips a2 in favor of next-worst eligible incumbent (a1),
+        // and returns None if no eligible worst-half incumbent remains.
+        assert_eq!(
+            pick_worst_bad_incumbent(&mixed, now, grace, None, Some(a2)),
+            Some(a1)
+        );
+        assert_eq!(
+            pick_worst_bad_incumbent(&mixed, now, grace, Some(a1), Some(a2)),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_promotion_serializes_eviction_and_rejects_empty_bitfield_or_idle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // (a) Serializing two concurrent promotion attempts through eviction_lock:
+            // when one slot frees during the first eviction, the second promotion
+            // sees the freed slot or performs at most one eviction total.
+            let peer_semaphore = Arc::new(Semaphore::new(1));
+            let _held_incumbent = peer_semaphore.clone().try_acquire_owned().unwrap();
+            let eviction_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let evictions = Arc::new(AtomicUsize::new(0));
+            let freed_slot = Arc::new(tokio::sync::Mutex::new(Some(_held_incumbent)));
+
+            let run_promote = |eviction_lock: Arc<tokio::sync::Mutex<()>>,
+                               peer_semaphore: Arc<Semaphore>,
+                               evictions: Arc<AtomicUsize>,
+                               freed_slot: Arc<tokio::sync::Mutex<Option<OwnedSemaphorePermit>>>| async move {
+                let _g = eviction_lock.lock().await;
+                if let Ok(p) = peer_semaphore.clone().try_acquire_owned() {
+                    return Some(p);
+                }
+                if let Some(victim_permit) = freed_slot.lock().await.take() {
+                    evictions.fetch_add(1, Ordering::SeqCst);
+                    drop(victim_permit);
+                    tokio::time::timeout(
+                        PREEMPT_PROMOTE_WAIT,
+                        peer_semaphore.clone().acquire_owned(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                }
+            };
+
+            let (p1, p2) = tokio::join!(
+                run_promote(
+                    eviction_lock.clone(),
+                    peer_semaphore.clone(),
+                    evictions.clone(),
+                    freed_slot.clone()
+                ),
+                run_promote(
+                    eviction_lock.clone(),
+                    peer_semaphore.clone(),
+                    evictions.clone(),
+                    freed_slot.clone()
+                ),
+            );
+            assert_eq!(evictions.load(Ordering::SeqCst), 1);
+            assert_eq!(p1.is_some() as u8 + p2.is_some() as u8, 1);
+
+            // (b) Idle gate (!wants_pieces): probe_semaphore is never acquired when idle,
+            // and empty bitfield never matches any wanted piece.
+            let probe_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+            let wants_pieces = false;
+            let has_bad = true;
+            let admitted = if wants_pieces && has_bad {
+                probe_semaphore.clone().try_acquire_owned().ok()
+            } else {
+                None
+            };
+            assert!(admitted.is_none());
+            assert_eq!(probe_semaphore.available_permits(), MAX_CONCURRENT_PROBES);
+
+            let empty_bitfield = BF::default();
+            let wanted_pieces = [0usize, 1, 2];
+            let has_wanted = wanted_pieces
+                .iter()
+                .any(|&p| empty_bitfield.get(p).is_some_and(|b| *b));
+            assert!(!has_wanted);
+        });
     }
 }

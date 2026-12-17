@@ -101,6 +101,10 @@ struct BenchArgs {
     /// Run the opt-in 70s idle-reader pause/resume test in --swarm mode.
     #[arg(long, default_value_t = false)]
     pause_test: bool,
+
+    /// Run the opt-in >=90s slow-drip preemption test in --swarm mode.
+    #[arg(long, default_value_t = false)]
+    preempt_test: bool,
 }
 
 struct TempWorkspace {
@@ -1751,7 +1755,7 @@ async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
     })
 }
 
-fn configure_swarm_settings_body(cache_bytes: i64, preload_pct: i64) -> Value {
+fn configure_swarm_settings_body(cache_bytes: i64, preload_pct: i64, conn_limit: i64) -> Value {
     json!({
         "CacheSize": cache_bytes,
         "ReaderReadAHead": 95,
@@ -1768,7 +1772,7 @@ fn configure_swarm_settings_body(cache_bytes: i64, preload_pct: i64) -> Value {
         "DisableUTP": false,
         "DisableTCP": false,
         "EnableIPv6": false,
-        "ConnectionsLimit": 25
+        "ConnectionsLimit": conn_limit
     })
 }
 
@@ -1777,6 +1781,16 @@ async fn configure_swarm_settings(
     base_url: &str,
     cache_bytes: i64,
     preload_pct: i64,
+) -> anyhow::Result<()> {
+    configure_swarm_settings_with_conn_limit(client, base_url, cache_bytes, preload_pct, 25).await
+}
+
+async fn configure_swarm_settings_with_conn_limit(
+    client: &Client,
+    base_url: &str,
+    cache_bytes: i64,
+    preload_pct: i64,
+    conn_limit: i64,
 ) -> anyhow::Result<()> {
     let get_resp = client
         .post(format!("{base_url}/settings"))
@@ -1793,7 +1807,7 @@ async fn configure_swarm_settings(
     let obj = sets
         .as_object_mut()
         .context("/settings get did not return JSON object")?;
-    for (k, v) in configure_swarm_settings_body(cache_bytes, preload_pct)
+    for (k, v) in configure_swarm_settings_body(cache_bytes, preload_pct, conn_limit)
         .as_object()
         .cloned()
         .unwrap_or_default()
@@ -1957,6 +1971,15 @@ struct PauseTestReport {
 }
 
 #[derive(Clone)]
+struct PreemptTestReport {
+    play_stalls: usize,
+    play_stall_max_ms: f64,
+    seek_4mib_median_ms: f64,
+    max_active_peers: i64,
+    verified: bool,
+}
+
+#[derive(Clone)]
 struct SwarmBinaryReport {
     label: String,
     version: String,
@@ -1966,6 +1989,7 @@ struct SwarmBinaryReport {
     tv_preloads: Vec<PreloadReport>,
     desktop_preloads: Vec<PreloadReport>,
     pause_report: Option<PauseTestReport>,
+    preempt_report: Option<PreemptTestReport>,
 }
 
 async fn run_swarm_preload_phase(
@@ -2362,6 +2386,201 @@ async fn run_swarm_pause_phase(
     result
 }
 
+async fn run_swarm_preempt_phase(
+    client: &Client,
+    bin_path: &Path,
+    label: &str,
+    base_swarm: &SwarmCtx,
+) -> anyhow::Result<PreemptTestReport> {
+    let ws = TempWorkspace::new(&format!("{label}-swarmpreempt"))?;
+    let http_port = free_loopback_port()?;
+    let bt_port = free_loopback_port()?;
+    let (mut child, base_url, _, _) =
+        spawn_server(bin_path, &ws.path, http_port, bt_port, client).await?;
+    let preempt_client = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+    let result = async {
+        const CONN_LIMIT: i64 = 8;
+        configure_swarm_settings_with_conn_limit(
+            client,
+            &base_url,
+            64 * 1024 * 1024,
+            50,
+            CONN_LIMIT,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (hash, file_id) = upload_torrent(
+            client,
+            &base_url,
+            base_swarm.torrent_bytes.as_ref(),
+            "bench_swarm.mkv",
+        )
+        .await?;
+        let stream_url =
+            format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
+
+        let num_pieces = base_swarm.size_bytes.div_ceil(base_swarm.piece_len);
+        let full = vec![true; num_pieces];
+        let mut profiles = Vec::with_capacity(12);
+        // 8 slow-drip seeders (0.8-1.5 Mbit/s, aggregate ~9 Mbit/s): keep last_useful_at_ms
+        // ticking so 10s idle stall rotation never fires, but too slow for 25 Mbit/s playback.
+        for kbps in [800u64, 900, 1000, 1100, 1200, 1300, 1400, 1500] {
+            profiles.push(PeerProfile {
+                have: full.clone(),
+                bw_cap_bps: kbps * 1_000 / 8,
+                rtt_ms: 40,
+                choke_delay: Duration::ZERO,
+                never_unchoke: false,
+                die_after: None,
+                join_delay: Duration::ZERO,
+                dead: false,
+                fast_seed: false,
+            });
+        }
+        // 4 fast seeders (80 Mbit/s each) joining at t = 65s.
+        for _ in 0..4 {
+            profiles.push(PeerProfile {
+                have: full.clone(),
+                bw_cap_bps: 80 * 1_000_000 / 8,
+                rtt_ms: 5,
+                choke_delay: Duration::ZERO,
+                never_unchoke: false,
+                die_after: None,
+                join_delay: Duration::from_secs(65),
+                dead: false,
+                fast_seed: true,
+            });
+        }
+        let preempt_swarm = SwarmCtx {
+            torrent_bytes: base_swarm.torrent_bytes.clone(),
+            info_hash: base_swarm.info_hash,
+            size_bytes: base_swarm.size_bytes,
+            piece_len: base_swarm.piece_len,
+            profiles,
+            dial_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let _dial_handles = preempt_swarm.dial_all(bt_port);
+        let t_start = Instant::now();
+        eprintln!(
+            "  [swarm-preempt] upload done hash={hash}, 8 slow-drip seeders active, 4 fast seeders join at +65s"
+        );
+
+        // 1. Stream at 4 Mbit/s for 65s so all 8 slow-drip incumbents cross 60s grace.
+        let slow_rate_bps = 4.0 * 1024.0 * 1024.0 / 8.0;
+        let slow_play = paced_playback(
+            &preempt_client,
+            &stream_url,
+            0,
+            slow_rate_bps,
+            Duration::from_secs(65),
+            None,
+        )
+        .await
+        .context("preempt 65s slow-drip phase")?;
+        let mut verified = slow_play.verified && slow_play.bytes_read > 0;
+
+        // 2. Poll active_peers from t = 65s..72s while fast seeders dial in and preempt.
+        let mut max_active_peers = 0i64;
+        for sec in [66u64, 68, 70, 72] {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t_start + Duration::from_secs(sec),
+            ))
+            .await;
+            let status: Value = client
+                .post(format!("{base_url}/torrents"))
+                .json(&json!({ "action": "get", "hash": hash }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let active = status["active_peers"].as_i64().unwrap_or(0);
+            max_active_peers = max_active_peers.max(active);
+            eprintln!("  [swarm-preempt] t={sec}s active_peers={active}");
+        }
+
+        // 3. t = 72s..92s: 20s paced playback at 25 Mbit/s.
+        let fast_off = 64 * preempt_swarm.piece_len;
+        let fast_rate_bps = 25.0 * 1024.0 * 1024.0 / 8.0;
+        let fast_play = paced_playback(
+            &preempt_client,
+            &stream_url,
+            fast_off,
+            fast_rate_bps,
+            Duration::from_secs(20),
+            None,
+        )
+        .await
+        .context("preempt 25 Mbit/s playback phase")?;
+        verified = verified && fast_play.verified && fast_play.bytes_read > 0;
+
+        let status_after: Value = client
+            .post(format!("{base_url}/torrents"))
+            .json(&json!({ "action": "get", "hash": hash }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let active_after = status_after["active_peers"].as_i64().unwrap_or(0);
+        max_active_peers = max_active_peers.max(active_after);
+        if max_active_peers > CONN_LIMIT {
+            anyhow::bail!(
+                "active_peers ({max_active_peers}) exceeded ConnectionsLimit ({CONN_LIMIT})"
+            );
+        }
+
+        // 4. 3 seeks (4 MiB each at 30%, 60%, 85%).
+        let mut seek_4mib = Vec::with_capacity(3);
+        for pct in [30usize, 60, 85] {
+            let off = preempt_swarm.size_bytes * pct / 100;
+            let off = off - (off % preempt_swarm.piece_len);
+            let t_s = Instant::now();
+            let (_ttfb, got, ok) = stream_range_and_measure(
+                &preempt_client,
+                &stream_url,
+                off,
+                off + preempt_swarm.piece_len - 1,
+                true,
+            )
+            .await?;
+            seek_4mib.push(t_s.elapsed().as_secs_f64() * 1000.0);
+            verified = verified && ok && got == preempt_swarm.piece_len;
+        }
+        let seek_4mib_median_ms = median_of(seek_4mib);
+
+        Ok::<PreemptTestReport, anyhow::Error>(PreemptTestReport {
+            play_stalls: fast_play.stalls,
+            play_stall_max_ms: fast_play.stall_max_ms,
+            seek_4mib_median_ms,
+            max_active_peers,
+            verified,
+        })
+    }
+    .await;
+    if result.is_err()
+        && let Ok(log_txt) = std::fs::read_to_string(ws.path.join("server.log"))
+    {
+        let tail: String = log_txt
+            .lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!(
+            "=== {label} swarm-preempt server.log tail ===\n{tail}\n==============================="
+        );
+    }
+    child.shutdown_and_wait();
+    result
+}
+
 async fn run_suite_for_binary(
     label: &str,
     bin_path: &Path,
@@ -2546,11 +2765,13 @@ async fn run_swarm_for_binary(
     label: &str,
     bin_path: &Path,
     client: &Client,
-    seed: u64,
-    playback_secs: u64,
-    iterations: usize,
-    pause_test: bool,
+    args: &BenchArgs,
 ) -> anyhow::Result<SwarmBinaryReport> {
+    let seed = args.swarm_seed;
+    let playback_secs = args.swarm_playback_secs;
+    let iterations = args.swarm_iterations;
+    let pause_test = args.pause_test;
+    let preempt_test = args.preempt_test;
     println!(
         "\n=== Swarm benchmarking {label} ({}) ===",
         bin_path.display()
@@ -2638,6 +2859,22 @@ async fn run_swarm_for_binary(
         None
     };
 
+    let preempt_report = if preempt_test {
+        let swarm = start_swarm(seed).await?;
+        let pr = run_swarm_preempt_phase(client, bin_path, label, &swarm).await?;
+        println!(
+            "    PREEMPT TEST: stalls={} (max {:.0}ms) seek_4mib_med={:.0}ms max_active_peers={} verified={}",
+            pr.play_stalls,
+            pr.play_stall_max_ms,
+            pr.seek_4mib_median_ms,
+            pr.max_active_peers,
+            pr.verified
+        );
+        Some(pr)
+    } else {
+        None
+    };
+
     Ok(SwarmBinaryReport {
         label: label.to_owned(),
         version,
@@ -2647,6 +2884,7 @@ async fn run_swarm_for_binary(
         tv_preloads,
         desktop_preloads,
         pause_report,
+        preempt_report,
     })
 }
 
@@ -2824,6 +3062,20 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
                 Some(p) => format!(
                     "readers@65s={} resume={:.0}/{:.0} ms verified={}",
                     p.readers_after_65s, p.resume_ttfb_ms, p.resume_4mib_ms, p.verified
+                ),
+                None => "skipped".to_owned(),
+            }),
+        ),
+        (
+            "Slow-drip preemption test (>=90s)",
+            Box::new(|r| match &r.preempt_report {
+                Some(p) => format!(
+                    "stalls={} (max {:.0}ms) seek_med={:.0}ms peers<={} verified={}",
+                    p.play_stalls,
+                    p.play_stall_max_ms,
+                    p.seek_4mib_median_ms,
+                    p.max_active_peers,
+                    p.verified
                 ),
                 None => "skipped".to_owned(),
             }),
@@ -3147,16 +3399,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let mut reports = Vec::new();
         for (label, path) in &bins {
-            let report = run_swarm_for_binary(
-                label,
-                path,
-                &client,
-                args.swarm_seed,
-                args.swarm_playback_secs,
-                args.swarm_iterations,
-                args.pause_test,
-            )
-            .await?;
+            let report = run_swarm_for_binary(label, path, &client, &args).await?;
             reports.push(report);
         }
         let markdown = render_swarm_markdown(&reports, &args);
