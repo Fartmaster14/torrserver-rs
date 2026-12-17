@@ -1430,6 +1430,7 @@ fn build_swarm_profiles(seed: u64, num_pieces: usize) -> Vec<PeerProfile> {
     profiles
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_swarm_connection(
     mut stream: TcpStream,
     info_hash: [u8; 20],
@@ -1463,9 +1464,9 @@ async fn serve_swarm_connection(
         if stream.read_exact(&mut peer_hs).await.is_err() {
             return;
         }
-    } else if stream.read_exact(&mut peer_hs).await.is_err() {
-        return;
-    } else if stream.write_all(&our_hs).await.is_err() {
+    } else if stream.read_exact(&mut peer_hs).await.is_err()
+        || stream.write_all(&our_hs).await.is_err()
+    {
         return;
     }
     if &peer_hs[1..20] != b"BitTorrent protocol" || peer_hs[28..48] != info_hash {
@@ -2149,7 +2150,7 @@ async fn run_swarm_tv_iteration(
             verified: verified
                 && churn
                     .as_ref()
-                    .map_or(false, |c| c.verified && c.bytes_read > 0),
+                    .is_some_and(|c| c.verified && c.bytes_read > 0),
         })
     }
     .await;
@@ -2488,7 +2489,8 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
     let _ = writeln!(md, "## TV profile (CacheSize 64 MiB)\n");
     let _ = writeln!(md, "| Metric | {header} |");
     let _ = writeln!(md, "|---|---:|");
-    let tv_rows: Vec<(&str, Box<dyn Fn(&SwarmBinaryReport) -> String>)> = vec![
+    type SwarmRowFn = Box<dyn Fn(&SwarmBinaryReport) -> String>;
+    let tv_rows: Vec<(&str, SwarmRowFn)> = vec![
         (
             "Cold TTFB (median)",
             Box::new(|r| {
@@ -2616,14 +2618,14 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
         ),
     ];
     for (name, f) in &tv_rows {
-        let cells = reports.iter().map(|r| f(r)).collect::<Vec<_>>().join(" | ");
+        let cells = reports.iter().map(f).collect::<Vec<_>>().join(" | ");
         let _ = writeln!(md, "| {name} | {cells} |");
     }
 
     let _ = writeln!(md, "\n## DESKTOP profile (CacheSize 1 GiB, preload only)\n");
     let _ = writeln!(md, "| Metric | {header} |");
     let _ = writeln!(md, "|---|---:|");
-    let desk_rows: Vec<(&str, Box<dyn Fn(&SwarmBinaryReport) -> String>)> = vec![
+    let desk_rows: Vec<(&str, SwarmRowFn)> = vec![
         (
             "Preload ~100 MiB (median)",
             Box::new(|r| {
@@ -2658,7 +2660,7 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
         ),
     ];
     for (name, f) in &desk_rows {
-        let cells = reports.iter().map(|r| f(r)).collect::<Vec<_>>().join(" | ");
+        let cells = reports.iter().map(f).collect::<Vec<_>>().join(" | ");
         let _ = writeln!(md, "| {name} | {cells} |");
     }
     md

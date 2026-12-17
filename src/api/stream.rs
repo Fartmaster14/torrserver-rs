@@ -544,7 +544,7 @@ async fn stream_torrent_file(
         inner: stream.take(content_len),
         _guard: state.engine.track_stream_for(hash),
     };
-    let chunk_stream = ReaderStream::with_capacity(guarded, 256 * 1024);
+    let chunk_stream = ReaderStream::with_capacity(guarded, 1024 * 1024);
     Ok((status_code, out_headers, Body::from_stream(chunk_stream)).into_response())
 }
 

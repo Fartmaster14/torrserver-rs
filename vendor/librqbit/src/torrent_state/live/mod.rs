@@ -541,6 +541,7 @@ impl TorrentStateLive {
             counters,
             first_message_received: AtomicBool::new(false),
             pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(self.is_upload_disabled()),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -614,6 +615,7 @@ impl TorrentStateLive {
             counters,
             first_message_received: AtomicBool::new(false),
             pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(state.is_upload_disabled()),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -1174,10 +1176,56 @@ impl TorrentStateLive {
 }
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 256;
+const ADAPTIVE_WINDOW_INTERVAL: Duration = Duration::from_millis(500);
+const ADAPTIVE_WINDOW_MIN: usize = 16;
+const UPLOAD_TIT_FOR_TAT_BURST_BYTES: u64 = 100 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct UploadChokeState {
+    choked: AtomicBool,
+}
+
+impl UploadChokeState {
+    pub(crate) fn new(initially_choked: bool) -> Self {
+        Self {
+            choked: AtomicBool::new(initially_choked),
+        }
+    }
+
+    pub(crate) fn is_choked(&self) -> bool {
+        self.choked.load(Ordering::Acquire)
+    }
+
+    /// Returns `Some(true)` on `false -> true` (send Choke),
+    /// `Some(false)` on `true -> false` (send Unchoke), or `None` if unchanged.
+    pub(crate) fn sync(
+        &self,
+        upload_disabled: bool,
+        torrent_finished: bool,
+        effective_uploaded_bytes: u64,
+        peer_fetched_bytes: u64,
+    ) -> Option<bool> {
+        let want_choke = upload_disabled
+            || (!torrent_finished
+                && effective_uploaded_bytes
+                    > peer_fetched_bytes.saturating_add(UPLOAD_TIT_FOR_TAT_BURST_BYTES));
+        let prev = !want_choke;
+        match self.choked.compare_exchange(
+            prev,
+            want_choke,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(want_choke),
+            Err(_) => None,
+        }
+    }
+}
 
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
+    max_window: usize,
 }
 
 impl PeerFlowControl {
@@ -1185,7 +1233,76 @@ impl PeerFlowControl {
         Self {
             i_am_choked: true,
             request_window: max_request_window,
+            max_window: max_request_window,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AdaptiveWindowState {
+    last_sample_at: Instant,
+    last_fetched_bytes: u64,
+    had_inflight_at_start: bool,
+    rate_ema_bps: Option<f64>,
+}
+
+impl AdaptiveWindowState {
+    pub(crate) fn new(now: Instant, initial_fetched_bytes: u64) -> Self {
+        Self {
+            last_sample_at: now,
+            last_fetched_bytes: initial_fetched_bytes,
+            had_inflight_at_start: false,
+            rate_ema_bps: None,
+        }
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_sample_at) >= ADAPTIVE_WINDOW_INTERVAL
+    }
+
+    pub(crate) fn pause(&mut self, now: Instant, fetched_bytes: u64) {
+        self.last_sample_at = now;
+        self.last_fetched_bytes = fetched_bytes;
+        self.had_inflight_at_start = false;
+    }
+
+    pub(crate) fn evaluate_at(
+        &mut self,
+        now: Instant,
+        fetched_bytes: u64,
+        inflight_count: usize,
+        max_window: usize,
+    ) -> Option<usize> {
+        if !self.is_due(now) {
+            return None;
+        }
+        let dt = now.saturating_duration_since(self.last_sample_at);
+        let delta_bytes = fetched_bytes.saturating_sub(self.last_fetched_bytes);
+        self.last_sample_at = now;
+        self.last_fetched_bytes = fetched_bytes;
+        let inflight_now = inflight_count > 0;
+        let was_busy = self.had_inflight_at_start;
+        self.had_inflight_at_start = inflight_now;
+
+        if !(was_busy && inflight_now) {
+            return None;
+        }
+
+        let dt_secs = dt.as_secs_f64().max(1e-6);
+        let sample_bps = delta_bytes as f64 / dt_secs;
+        let ema = match self.rate_ema_bps {
+            Some(prev) => prev * 0.7 + sample_bps * 0.3,
+            None => sample_bps,
+        };
+        self.rate_ema_bps = Some(ema);
+
+        let max_w = max_window.max(1);
+        let min_w = ADAPTIVE_WINDOW_MIN.min(max_w);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let desired = ((ema / CHUNK_SIZE as f64) * 2.0)
+            .round()
+            .clamp(min_w as f64, max_w as f64) as usize;
+        Some(desired.clamp(min_w, max_w))
     }
 }
 
@@ -1213,6 +1330,7 @@ struct PeerHandler {
 
     first_message_received: AtomicBool,
     pending_upload_requests: AtomicUsize,
+    upload_choke: UploadChokeState,
 
     cancel_token: CancellationToken,
 
@@ -1371,14 +1489,30 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         if let Some(reqq) = hs.reqq.and_then(|reqq| usize::try_from(reqq).ok())
             && reqq > 0
         {
-            let request_window = reqq.min(self.state.max_request_window());
-            let mut flow = self.lock_flow_control("update request window");
-            if flow.request_window != request_window {
-                debug!(
-                    reqq,
-                    request_window, "updated peer request window from extended handshake"
-                );
-                flow.request_window = request_window;
+            let max_window = reqq.min(self.state.max_request_window()).max(1);
+            let changed = {
+                let mut flow = self.lock_flow_control("update request window");
+                let prev_window = flow.request_window;
+                let prev_max = flow.max_window;
+                flow.max_window = max_window;
+                if flow.request_window == prev_max {
+                    flow.request_window = max_window;
+                } else {
+                    flow.request_window = flow.request_window.min(max_window);
+                }
+                if flow.request_window != prev_window {
+                    debug!(
+                        reqq,
+                        request_window = flow.request_window,
+                        max_window,
+                        "updated peer request window from extended handshake"
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
                 self.notify_request_slots_changed();
             }
         }
@@ -1742,9 +1876,53 @@ impl PeerHandler {
         result
     }
 
+    fn effective_uploaded_bytes(&self) -> u64 {
+        self.counters
+            .uploaded_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(
+                (self.pending_upload_requests.load(Ordering::Relaxed) as u64)
+                    .saturating_mul(u64::from(CHUNK_SIZE)),
+            )
+    }
+
+    fn sync_upload_choke(&self, torrent_finished: bool) -> bool {
+        let upload_disabled = self.state.is_upload_disabled();
+        let effective_uploaded = self.effective_uploaded_bytes();
+        let fetched = self.counters.fetched_bytes.load(Ordering::Relaxed);
+        if let Some(choke) =
+            self.upload_choke
+                .sync(upload_disabled, torrent_finished, effective_uploaded, fetched)
+        {
+            let msg = if choke {
+                Message::Choke
+            } else {
+                Message::Unchoke
+            };
+            let _ = self.tx.send(WriterRequest::Message(msg));
+        }
+        self.upload_choke.is_choked()
+    }
+
     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
-        if self.state.is_upload_disabled() {
-            return Ok(());
+        let upload_disabled = self.state.is_upload_disabled();
+        if upload_disabled
+            || self.upload_choke.is_choked()
+            || self.effective_uploaded_bytes()
+                > self
+                    .counters
+                    .fetched_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(UPLOAD_TIT_FOR_TAT_BURST_BYTES)
+        {
+            let finished = if upload_disabled {
+                false
+            } else {
+                self.state.is_finished()
+            };
+            if self.sync_upload_choke(finished) {
+                return Ok(());
+            }
         }
 
         const MAX_PENDING_UPLOAD_REQUESTS: usize = 64;
@@ -1928,6 +2106,7 @@ impl PeerHandler {
         cancel_epoch: Option<&AtomicU64>,
         loop_cancel_epoch: &mut u64,
         stall: &mut StallRotationState,
+        adaptive: &mut AdaptiveWindowState,
     ) -> bool {
         loop {
             let Some(notify) = self.request_slots_changed() else {
@@ -1952,11 +2131,42 @@ impl PeerHandler {
                     }
                 },
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    self.apply_adapted_request_window(adaptive);
                     if self.should_rotate_stalled(stall) {
                         debug!(peer = ?self.addr, "aborting chunk batch on stalled peer while queued peers wait");
                         return false;
                     }
                 }
+            }
+        }
+    }
+
+    fn apply_adapted_request_window(&self, adaptive: &mut AdaptiveWindowState) {
+        let now = Instant::now();
+        if !adaptive.is_due(now) {
+            return;
+        }
+        let fetched_bytes = self.counters.fetched_bytes.load(Ordering::Relaxed);
+        let (i_am_choked, max_window) = {
+            let flow = self.lock_flow_control("adaptive_window_read");
+            (flow.i_am_choked, flow.max_window)
+        };
+        if i_am_choked || !self.state.files.wants_pieces() {
+            adaptive.pause(now, fetched_bytes);
+            return;
+        }
+        let inflight_count = self.requested_inflight_count().unwrap_or(0);
+        if let Some(new_window) =
+            adaptive.evaluate_at(now, fetched_bytes, inflight_count, max_window)
+        {
+            let grew = {
+                let mut flow = self.lock_flow_control("adaptive_window_write");
+                let prev = flow.request_window;
+                flow.request_window = new_window;
+                new_window > prev
+            };
+            if grew {
+                self.notify_request_slots_changed();
             }
         }
     }
@@ -1982,6 +2192,7 @@ impl PeerHandler {
         &self,
         choked_since: &mut Option<Instant>,
         stall: &mut StallRotationState,
+        adaptive: &mut AdaptiveWindowState,
     ) -> bool {
         loop {
             let Some(notify) = self.request_slots_changed() else {
@@ -1992,6 +2203,10 @@ impl PeerHandler {
             if !self.state.files.wants_pieces() {
                 *choked_since = None;
                 stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                adaptive.pause(
+                    Instant::now(),
+                    self.counters.fetched_bytes.load(Ordering::Relaxed),
+                );
                 return true;
             }
             if self.can_send_request() {
@@ -1999,6 +2214,10 @@ impl PeerHandler {
                 return true;
             }
             if self.is_choked() {
+                adaptive.pause(
+                    Instant::now(),
+                    self.counters.fetched_bytes.load(Ordering::Relaxed),
+                );
                 let since = *choked_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= CHOKED_ROTATE_TIMEOUT
                     && self.state.peers.stats.queued.load(Ordering::Relaxed) > 0
@@ -2014,7 +2233,12 @@ impl PeerHandler {
                     debug!(peer = ?self.addr, "rotating stalled peer while queued peers wait");
                     return false;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+                if tokio::time::timeout(Duration::from_secs(1), notified)
+                    .await
+                    .is_err()
+                {
+                    self.apply_adapted_request_window(adaptive);
+                }
             }
         }
     }
@@ -2045,6 +2269,10 @@ impl PeerHandler {
         let mut choked_since: Option<Instant> = None;
         let mut stall =
             StallRotationState::new(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+        let mut adaptive = AdaptiveWindowState::new(
+            Instant::now(),
+            self.counters.fetched_bytes.load(Ordering::Relaxed),
+        );
 
         loop {
             // If we have full torrent, we don't need to request more pieces.
@@ -2052,6 +2280,13 @@ impl PeerHandler {
             if self.state.is_finished_and_no_active_streams() {
                 choked_since = None;
                 stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                adaptive.pause(
+                    Instant::now(),
+                    self.counters.fetched_bytes.load(Ordering::Relaxed),
+                );
+                if self.upload_choke.is_choked() && !self.state.is_upload_disabled() {
+                    self.sync_upload_choke(true);
+                }
                 update_interest(self, false)?;
                 if self
                     .state
@@ -2080,6 +2315,10 @@ impl PeerHandler {
             if !self.state.files.wants_pieces() {
                 choked_since = None;
                 stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                adaptive.pause(
+                    Instant::now(),
+                    self.counters.fetched_bytes.load(Ordering::Relaxed),
+                );
                 update_interest(self, false)?;
                 let mut new_piece_notify = std::pin::pin!(self.state.new_pieces_notify.notified());
                 new_piece_notify.as_mut().enable();
@@ -2099,14 +2338,26 @@ impl PeerHandler {
                 debug!(peer = ?self.addr, "rotating stalled peer before request slot wait");
                 return Ok(());
             }
-            if !aframe!(self.wait_for_request_slot_or_rotate(&mut choked_since, &mut stall)).await {
+            if !aframe!(self.wait_for_request_slot_or_rotate(
+                &mut choked_since,
+                &mut stall,
+                &mut adaptive
+            ))
+            .await
+            {
                 return Ok(());
             }
             if !self.state.files.wants_pieces() {
                 choked_since = None;
                 stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
+                adaptive.pause(
+                    Instant::now(),
+                    self.counters.fetched_bytes.load(Ordering::Relaxed),
+                );
                 continue;
             }
+
+            self.apply_adapted_request_window(&mut adaptive);
 
             // Acquire a piece or co-op head chunk stripe.
             let mut loop_seek_epoch = self.state.stream_seek_epoch.load(Ordering::Acquire);
@@ -2164,6 +2415,7 @@ impl PeerHandler {
                     cancel_epoch.as_deref(),
                     &mut loop_cancel_epoch,
                     &mut stall,
+                    &mut adaptive,
                 ))
                 .await
                 {
@@ -2188,6 +2440,7 @@ impl PeerHandler {
                     cancel_epoch.as_deref(),
                     &mut loop_cancel_epoch,
                     &mut stall,
+                    &mut adaptive,
                 ))
                 .await
                 {
@@ -2536,6 +2789,23 @@ impl PeerHandler {
         };
         write_res.with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
 
+        if self.upload_choke.is_choked() && !self.state.is_upload_disabled() {
+            let within_budget = self.effective_uploaded_bytes()
+                <= self
+                    .counters
+                    .fetched_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(UPLOAD_TIT_FOR_TAT_BURST_BYTES);
+            let finished = if within_budget {
+                false
+            } else {
+                self.state.is_finished()
+            };
+            if within_budget || finished {
+                self.sync_upload_choke(finished);
+            }
+        }
+
         Ok(())
     }
 
@@ -2830,5 +3100,90 @@ mod stall_rotation_tests {
             grace,
             stall_timeout,
         ));
+    }
+
+    #[test]
+    fn adaptive_window_decays_on_busy_stall_skips_idle_and_clamps_small_max() {
+        let t0 = Instant::now();
+        let mut adaptive = AdaptiveWindowState::new(t0, 0);
+
+        // Prime had_inflight_at_start = true with inflight > 0.
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(500), 0, 1, 256),
+            None
+        );
+
+        // (a) inflight > 0 + delta_bytes == 0 decays window to 16.
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(1000), 0, 1, 256),
+            Some(16)
+        );
+
+        // (b) inflight == 0 idle intervals preserve window (return None).
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(1500), 0, 0, 256),
+            None
+        );
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(2000), 0, 0, 256),
+            None
+        );
+
+        // (c) fast rate grows window back to max_window (256).
+        // Prime had_inflight_at_start = true again.
+        let mut fetched = 0u64;
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(2500), fetched, 16, 256),
+            None
+        );
+        let mut last = None;
+        for step in 1..=20 {
+            // ~8 MiB / 500ms = 16 MiB/s -> (16 MiB/s / 16 KiB) * 2 = 2048 -> clamped to 256.
+            fetched += 8 * 1024 * 1024;
+            last = adaptive.evaluate_at(
+                t0 + Duration::from_millis(2500 + step * 500),
+                fetched,
+                16,
+                256,
+            );
+        }
+        assert_eq!(last, Some(256));
+
+        // (d) max_window = 8 clamps cleanly to 8 without panic.
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(13000), fetched, 1, 8),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn upload_choke_state_enforces_burst_emits_once_and_exempts_finished() {
+        let state = UploadChokeState::new(false);
+        assert!(!state.is_choked());
+
+        // <= 100 KiB allowed without choke.
+        assert_eq!(state.sync(false, false, 100 * 1024, 0), None);
+        assert!(!state.is_choked());
+
+        // > 100 KiB emits Some(true) once, then None.
+        assert_eq!(state.sync(false, false, 100 * 1024 + 1, 0), Some(true));
+        assert!(state.is_choked());
+        assert_eq!(state.sync(false, false, 200 * 1024, 0), None);
+        assert!(state.is_choked());
+
+        // Recovery via fetched_bytes emits Some(false) once, then None.
+        assert_eq!(state.sync(false, false, 200 * 1024, 150 * 1024), Some(false));
+        assert!(!state.is_choked());
+        assert_eq!(state.sync(false, false, 200 * 1024, 150 * 1024), None);
+
+        // Choke again, then torrent_finished == true unchokes.
+        assert_eq!(state.sync(false, false, 300 * 1024, 150 * 1024), Some(true));
+        assert_eq!(state.sync(false, true, 300 * 1024, 150 * 1024), Some(false));
+        assert!(!state.is_choked());
+
+        // upload_disabled == true always forces choke even when torrent_finished == true.
+        assert_eq!(state.sync(true, true, 0, 1_000_000), Some(true));
+        assert!(state.is_choked());
+        assert_eq!(state.sync(true, true, 0, 1_000_000), None);
     }
 }
