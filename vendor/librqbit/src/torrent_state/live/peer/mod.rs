@@ -28,6 +28,8 @@ pub(crate) type InflightRequest = ChunkInfo;
 pub(crate) type PeerRx = UnboundedReceiver<WriterRequest>;
 pub(crate) type PeerTx = UnboundedSender<WriterRequest>;
 
+const MAX_LATE_CANCELLED_TOLERANCE: u32 = 512;
+
 #[derive(Debug)]
 pub(crate) struct Peer {
     pub addr: SocketAddr,
@@ -371,7 +373,9 @@ impl LivePeerState {
                     begin: req.offset,
                     length: req.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
+                *late_cancelled_request_tolerance = late_cancelled_request_tolerance
+                    .saturating_add(1)
+                    .min(MAX_LATE_CANCELLED_TOLERANCE);
                 removed_any = true;
                 false
             } else {
@@ -398,4 +402,37 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librqbit_core::lengths::Lengths;
+
+    #[test]
+    fn late_cancelled_request_tolerance_is_capped_and_preserved_across_new_batch() {
+        let (tx, _rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::new([1u8; 20]), tx, false, ConnectionKind::Tcp);
+        let lengths = Lengths::new(16 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+        let p0 = lengths.validate_piece_index(0).unwrap();
+
+        let chunks: Vec<ChunkInfo> = lengths.iter_chunk_infos(p0).take(605).collect();
+        for ci in &chunks {
+            assert!(live.add_inflight_request(*ci));
+        }
+        live.cancel_inflight_requests_for_piece(p0);
+        assert_eq!(live.requested_inflight_count(), 0);
+        assert_eq!(
+            live.late_cancelled_request_tolerance,
+            MAX_LATE_CANCELLED_TOLERANCE
+        );
+        assert!(live.late_cancelled_request_tolerance <= 512);
+
+        // Fresh request immediately after cancel must NOT zero tolerance while late canceled chunks may still be in flight on the wire.
+        assert!(live.add_inflight_request(chunks[0]));
+        assert_eq!(
+            live.late_cancelled_request_tolerance,
+            MAX_LATE_CANCELLED_TOLERANCE
+        );
+    }
 }

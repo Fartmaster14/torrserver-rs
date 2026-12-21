@@ -2740,30 +2740,14 @@ impl TorrEngine {
         }
     }
 
-    async fn warm_preload_segment(
+    async fn drain_preload_stream(
         &self,
+        mut stream: librqbit::FileStream,
+        span: u64,
         ctx: &PreloadSegmentCtx<'_>,
-        start_pos: u64,
-        target_end: u64,
-        total_read_acc: &mut u64,
+        total_read_acc: &AtomicU64,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), bool> {
-        let span = target_end.saturating_sub(start_pos);
-        if span == 0 {
-            return Ok(());
-        }
-        let lookahead = ctx
-            .piece_len
-            .saturating_mul(8)
-            .clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
-            .min(span);
-        let mut stream = ctx
-            .handle
-            .clone()
-            .stream_with_bounds_at(ctx.rqbit_id, start_pos, lookahead, Some(target_end))
-            .await
-            .map_err(|_| true)?;
-
         let mut seg_read = 0u64;
         let mut last_sync = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
@@ -2779,13 +2763,13 @@ impl TorrEngine {
                                 return Err(false);
                             }
                             seg_read += n as u64;
-                            *total_read_acc += n as u64;
+                            let total = total_read_acc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                             if seg_read.saturating_sub(last_sync) >= 1024 * 1024 || seg_read >= span {
                                 last_sync = seg_read;
                                 let cached = self
                                     .get_ram_cache_for_hash(ctx.key)
                                     .map(|c| c.cached_bytes_in_file_ranges(ctx.rqbit_id, ctx.all_ranges))
-                                    .unwrap_or(*total_read_acc);
+                                    .unwrap_or(total);
                                 ctx.preload_atomic
                                     .fetch_max(cached.min(i64::MAX as u64) as i64, Ordering::AcqRel);
                             }
@@ -2933,45 +2917,123 @@ impl TorrEngine {
                 entry.preload_ranges = ranges.clone();
             }
 
-            let mut total_read = 0u64;
+            let total_read = AtomicU64::new(0);
             let mut read_failed = false;
             let seg_ctx = PreloadSegmentCtx {
                 key: &key,
-                handle: &handle,
                 rqbit_id: mapped.rqbit_id,
-                piece_len,
                 all_ranges: &ranges,
                 preload_atomic: &preload_atomic,
             };
 
-            if head_goal > 0
-                && let Err(failed) = engine
-                    .warm_preload_segment(&seg_ctx, 0, head_goal, &mut total_read, &mut cancel_rx)
-                    .await
-            {
-                read_failed = failed;
-            }
+            let lookahead_for = |span: u64| {
+                piece_len
+                    .saturating_mul(8)
+                    .clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
+                    .min(span)
+            };
 
-            if !read_failed
-                && !*cancel_rx.borrow()
-                && tail_bytes > 0
-                && let Err(failed) = engine
-                    .warm_preload_segment(
-                        &seg_ctx,
-                        file_len - tail_bytes,
-                        file_len,
-                        &mut total_read,
-                        &mut cancel_rx,
-                    )
-                    .await
-            {
-                read_failed = failed;
+            // Open tail stream FIRST and head stream SECOND so head deterministically receives
+            // the higher stream_id and stays priority #0.
+            let tail_stream = if tail_bytes > 0 {
+                let tail_start = file_len - tail_bytes;
+                let tail_lookahead = lookahead_for(tail_bytes);
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        let mut entry = entry_arc.write();
+                        if entry.preload_generation == my_gen {
+                            entry.preload_cancel = None;
+                        }
+                        return;
+                    }
+                    res = handle.clone().stream_with_bounds_at(
+                        mapped.rqbit_id,
+                        tail_start,
+                        tail_lookahead,
+                        Some(file_len),
+                    ) => match res {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            read_failed = true;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            let head_stream = if !read_failed && head_goal > 0 {
+                let head_lookahead = lookahead_for(head_goal);
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        drop(tail_stream);
+                        let mut entry = entry_arc.write();
+                        if entry.preload_generation == my_gen {
+                            entry.preload_cancel = None;
+                        }
+                        return;
+                    }
+                    res = handle.clone().stream_with_bounds_at(
+                        mapped.rqbit_id,
+                        0,
+                        head_lookahead,
+                        Some(head_goal),
+                    ) => match res {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            read_failed = true;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if !read_failed {
+                let mut head_cancel = cancel_rx.clone();
+                let mut tail_cancel = cancel_rx.clone();
+                let head_fut = async {
+                    if let Some(s) = head_stream {
+                        engine
+                            .drain_preload_stream(
+                                s,
+                                head_goal,
+                                &seg_ctx,
+                                &total_read,
+                                &mut head_cancel,
+                            )
+                            .await
+                    } else {
+                        Ok(())
+                    }
+                };
+                let tail_fut = async {
+                    if let Some(s) = tail_stream {
+                        engine
+                            .drain_preload_stream(
+                                s,
+                                tail_bytes,
+                                &seg_ctx,
+                                &total_read,
+                                &mut tail_cancel,
+                            )
+                            .await
+                    } else {
+                        Ok(())
+                    }
+                };
+                let (head_res, tail_res) = tokio::join!(head_fut, tail_fut);
+                if matches!(head_res, Err(true)) || matches!(tail_res, Err(true)) {
+                    read_failed = true;
+                }
             }
 
             let final_cached = engine
                 .get_ram_cache_for_hash(&key)
                 .map(|c| c.cached_bytes_in_file_ranges(mapped.rqbit_id, &ranges))
-                .unwrap_or(total_read)
+                .unwrap_or_else(|| total_read.load(Ordering::Relaxed))
                 .min(goal) as i64;
 
             let mut entry = entry_arc.write();
@@ -3813,9 +3875,7 @@ fn strip_magnet_trackers(url: &str, hash: Option<&str>) -> String {
 
 struct PreloadSegmentCtx<'a> {
     key: &'a str,
-    handle: &'a ManagedTorrentHandle,
     rqbit_id: usize,
-    piece_len: u64,
     all_ranges: &'a [(u64, u64)],
     preload_atomic: &'a Arc<AtomicI64>,
 }

@@ -22,6 +22,49 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::models::{CacheState, ItemState, ReaderState, TorrentStatus};
 
+const MAX_INLINE_READER_WINDOWS: usize = 4;
+
+enum ReaderWindows {
+    Inline {
+        buf: [(u32, u32, u32); MAX_INLINE_READER_WINDOWS],
+        len: usize,
+    },
+    Heap(Vec<(u32, u32, u32)>),
+}
+
+impl ReaderWindows {
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0, 0); MAX_INLINE_READER_WINDOWS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, window: (u32, u32, u32)) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < MAX_INLINE_READER_WINDOWS {
+                    buf[*len] = window;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(MAX_INLINE_READER_WINDOWS + 4);
+                    vec.extend_from_slice(&buf[..*len]);
+                    vec.push(window);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(window),
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, u32, u32)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,7 +269,7 @@ impl TorrRamCache {
             }
             if self.has_reserved_pieces.load(Ordering::Acquire) {
                 let (dpl, total_pieces, behind, ahead) = self.reader_window_params(readers.len());
-                let mut windows = Vec::with_capacity(readers.len());
+                let mut windows = ReaderWindows::new();
                 for cursor in readers.values() {
                     if let Some(w) = self.cursor_window(cursor, dpl, total_pieces, behind, ahead) {
                         windows.push(w);
@@ -239,8 +282,9 @@ impl TorrRamCache {
         };
         if let Some(windows) = prune_windows {
             let mut reserved = self.reserved_pieces.lock();
+            let slice = windows.as_slice();
             reserved.retain(|&rp, _| {
-                windows
+                slice
                     .iter()
                     .any(|&(_s, e, reader_p)| rp >= reader_p && rp < e)
             });
@@ -720,20 +764,31 @@ impl TorrRamCache {
 
     /// Synchronizes evicted pieces back into `librqbit` `ChunkTracker` (safe outside `pwrite_all`).
     pub fn flush_pending_evictions(&self) {
-        if !self.has_pending_evictions.swap(false, Ordering::AcqRel) {
+        if !self.has_pending_evictions.load(Ordering::Acquire) {
             return;
         }
+        let Some(handle) = self
+            .torrent_handle
+            .read()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+        else {
+            return;
+        };
         let to_evict: Vec<ValidPieceIndex> = {
             let mut q = self.pending_evictions.lock();
             if q.is_empty() {
+                self.has_pending_evictions.store(false, Ordering::Release);
                 return;
             }
-            q.drain(..).collect()
+            let drained = q.drain(..).collect();
+            self.has_pending_evictions.store(false, Ordering::Release);
+            drained
         };
-        if let Some(weak) = self.torrent_handle.read().as_ref()
-            && let Some(handle) = weak.upgrade()
-        {
-            let _ = handle.evict_pieces(&to_evict);
+        if handle.evict_pieces(&to_evict).is_err() {
+            let mut q = self.pending_evictions.lock();
+            q.extend(to_evict);
+            self.has_pending_evictions.store(true, Ordering::Release);
         }
     }
 
@@ -796,7 +851,8 @@ impl TorrRamCache {
     /// Returns whether `librqbit` should acquire `piece_index` given `CacheSize` and active windows.
     pub fn allow_piece_acquire(&self, piece_index: ValidPieceIndex) -> bool {
         let p = piece_index.get();
-        let (window_count, in_lookahead, is_head_or_next) = {
+        let need_windows = self.has_reserved_pieces.load(Ordering::Acquire);
+        let (window_count, in_lookahead, is_head_or_next, active_windows) = {
             let readers = self.readers.read();
             if readers.is_empty() {
                 return false;
@@ -805,8 +861,9 @@ impl TorrRamCache {
             let mut count = 0usize;
             let mut lookahead = false;
             let mut head_next = false;
+            let mut windows = need_windows.then(ReaderWindows::new);
             for cursor in readers.values() {
-                if let Some((_s, e, reader_p)) =
+                if let Some((s, e, reader_p)) =
                     self.cursor_window(cursor, dpl, total_pieces, behind, ahead)
                 {
                     count += 1;
@@ -816,9 +873,12 @@ impl TorrRamCache {
                             head_next = true;
                         }
                     }
+                    if let Some(w) = windows.as_mut() {
+                        w.push((s, e, reader_p));
+                    }
                 }
             }
-            (count, lookahead, head_next)
+            (count, lookahead, head_next, windows)
         };
 
         // Never download pieces in the background when nobody is playing or preloading.
@@ -842,14 +902,9 @@ impl TorrRamCache {
 
         let piece_alloc = self.pool.piece_len as u64;
         let now = Instant::now();
-        let active_windows = if self.has_reserved_pieces.load(Ordering::Acquire) {
-            Some(self.active_reader_windows())
-        } else {
-            None
-        };
         let mut reserved = self.reserved_pieces.lock();
         if !reserved.is_empty() {
-            if let Some(windows) = active_windows.as_deref() {
+            if let Some(windows) = active_windows.as_ref().map(ReaderWindows::as_slice) {
                 reserved.retain(|&rp, ts| {
                     ts.elapsed() < Duration::from_secs(15)
                         && windows
@@ -1762,6 +1817,61 @@ mod tests {
             cache.cached_bytes_in_file_ranges(0, &[(0, piece_len as u64)]),
             piece_len as u64,
             "verified completed piece must report full piece length"
+        );
+    }
+
+    #[test]
+    fn reader_windows_inline_up_to_four_and_spills_to_heap_above_four() {
+        let mut rw = ReaderWindows::new();
+        assert!(matches!(rw, ReaderWindows::Inline { len: 0, .. }));
+        assert_eq!(rw.as_slice().len(), 0);
+
+        for i in 0..4u32 {
+            rw.push((i, i + 1, i));
+            assert!(matches!(rw, ReaderWindows::Inline { .. }));
+            assert_eq!(rw.as_slice().len(), (i + 1) as usize);
+        }
+
+        rw.push((4, 5, 4));
+        assert!(matches!(rw, ReaderWindows::Heap(_)));
+        assert_eq!(
+            rw.as_slice(),
+            &[(0, 1, 0), (1, 2, 1), (2, 3, 2), (3, 4, 3), (4, 5, 4)]
+        );
+    }
+
+    #[test]
+    fn flush_pending_evictions_requeues_when_handle_unbound() {
+        let piece_len = 64 * 1024u32;
+        let total_len = piece_len as u64 * 4;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let cache = TorrRamCache::new(
+            Id20::new([9u8; 20]),
+            lengths,
+            vec![(0, total_len)],
+            4 * piece_len as u64,
+            95,
+        );
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let p1 = lengths.validate_piece_index(1).unwrap();
+        {
+            let mut q = cache.pending_evictions.lock();
+            q.push_back(p0);
+            q.push_back(p1);
+        }
+        cache.has_pending_evictions.store(true, Ordering::Release);
+
+        // With `torrent_handle == None`, both queue items and the flag must be preserved.
+        cache.flush_pending_evictions();
+        assert!(cache.has_pending_evictions.load(Ordering::Acquire));
+        assert_eq!(
+            cache
+                .pending_evictions
+                .lock()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![p0, p1]
         );
     }
 }

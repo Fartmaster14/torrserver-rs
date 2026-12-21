@@ -30,6 +30,7 @@ const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 pub(crate) const IDLE_READER_PARK_TIMEOUT_MS: u64 = 60_000;
 const POLL_TOUCH_INTERVAL_MS: u64 = 5_000;
 const PARK_CHECK_INTERVAL_MS: u64 = 1_000;
+const MAX_EVICT_ERR_RETRIES: u8 = 4;
 
 pub(crate) struct StreamActivity {
     last_poll_ms: AtomicU64,
@@ -72,20 +73,19 @@ impl StreamState {
         lengths.compute_current_piece(self.position, self.file_abs_offset)
     }
 
-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+    fn piece_range(&self, lengths: &Lengths) -> std::ops::Range<u32> {
         let eff_end = self.max_end.map_or(self.file_len, |m| m.min(self.file_len));
         let start = self.file_abs_offset.saturating_add(self.position);
         let abs_end = self.file_abs_offset.saturating_add(eff_end);
         let end = start.saturating_add(self.lookahead_bytes).min(abs_end);
         let dpl = lengths.default_piece_length().max(1) as u64;
-        let range = if end <= start {
+        if end <= start {
             0..0
         } else {
             let start_id = u32::try_from(start / dpl).unwrap_or(u32::MAX);
             let end_id = u32::try_from(end.div_ceil(dpl)).unwrap_or(u32::MAX);
             start_id..end_id
-        };
-        range.filter_map(|i| lengths.validate_piece_index(i))
+        }
     }
 }
 
@@ -202,46 +202,121 @@ impl TorrentStreams {
         }
     }
 
+    /// True iff at least one unparked stream has `max_end.is_some()` and no unparked stream has `max_end.is_none()`.
+    pub(crate) fn is_bounded_preload_only(&self) -> bool {
+        let mut any_bounded = false;
+        let mut any_unbounded = false;
+        for s in self.streams.iter() {
+            let vm = s.value();
+            if vm.activity.is_parked() {
+                continue;
+            }
+            if vm.max_end.is_some() {
+                any_bounded = true;
+            } else {
+                any_unbounded = true;
+            }
+        }
+        any_bounded && !any_unbounded
+    }
+
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
     pub(crate) fn iter_next_pieces<'a>(
         &'a self,
         lengths: &'a Lengths,
     ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
-        struct Interleave<I> {
-            all: VecDeque<I>,
-            seen: HashSet<ValidPieceIndex>,
+        enum StreamPiecesIter<'a> {
+            Empty,
+            Single {
+                range: std::ops::Range<u32>,
+                lengths: &'a Lengths,
+            },
+            Interleave {
+                all: VecDeque<std::ops::Range<u32>>,
+                seen: HashSet<ValidPieceIndex>,
+                lengths: &'a Lengths,
+            },
         }
 
-        impl<I: Iterator<Item = ValidPieceIndex>> Iterator for Interleave<I> {
+        impl Iterator for StreamPiecesIter<'_> {
             type Item = ValidPieceIndex;
 
             fn next(&mut self) -> Option<Self::Item> {
-                while let Some(mut it) = self.all.pop_front() {
-                    for piece in it.by_ref() {
-                        if self.seen.insert(piece) {
-                            self.all.push_back(it);
-                            return Some(piece);
+                match self {
+                    Self::Empty => None,
+                    Self::Single { range, lengths } => {
+                        for id in range.by_ref() {
+                            if let Some(valid) = lengths.validate_piece_index(id) {
+                                return Some(valid);
+                            }
                         }
+                        None
+                    }
+                    Self::Interleave { all, seen, lengths } => {
+                        while let Some(mut range) = all.pop_front() {
+                            for id in range.by_ref() {
+                                if let Some(piece) = lengths.validate_piece_index(id)
+                                    && seen.insert(piece)
+                                {
+                                    all.push_back(range);
+                                    return Some(piece);
+                                }
+                            }
+                        }
+                        None
                     }
                 }
-                None
             }
         }
 
-        let mut entries: Vec<_> = self
-            .streams
-            .iter()
-            .filter(|s| !s.value().activity.is_parked())
-            .map(|s| (*s.key(), s.value().queue(lengths)))
-            .collect();
+        let mut first: Option<(StreamId, std::ops::Range<u32>)> = None;
+        let mut second: Option<(StreamId, std::ops::Range<u32>)> = None;
+        let mut multi: Option<Vec<(StreamId, std::ops::Range<u32>)>> = None;
 
-        // Always prioritize the most recently opened/seeked stream deterministically.
-        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let all: VecDeque<_> = entries.into_iter().map(|(_, q)| q).collect();
+        for s in self.streams.iter() {
+            let vm = s.value();
+            if vm.activity.is_parked() {
+                continue;
+            }
+            let item = (*s.key(), vm.piece_range(lengths));
+            if let Some(v) = multi.as_mut() {
+                v.push(item);
+            } else if first.is_none() {
+                first = Some(item);
+            } else if second.is_none() {
+                second = Some(item);
+            } else {
+                let mut v = Vec::with_capacity(4);
+                v.push(first.take().expect("first checked"));
+                v.push(second.take().expect("second checked"));
+                v.push(item);
+                multi = Some(v);
+            }
+        }
 
-        Interleave {
-            all,
-            seen: HashSet::new(),
+        match (multi, first, second) {
+            (None, None, None) => StreamPiecesIter::Empty,
+            (None, Some((_, range)), None) => StreamPiecesIter::Single { range, lengths },
+            (multi, first, second) => {
+                let mut entries = multi.unwrap_or_else(|| {
+                    let mut v = Vec::with_capacity(2);
+                    if let Some(f) = first {
+                        v.push(f);
+                    }
+                    if let Some(s) = second {
+                        v.push(s);
+                    }
+                    v
+                });
+                // Always prioritize the most recently opened/seeked stream deterministically.
+                entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+                let all: VecDeque<_> = entries.into_iter().map(|(_, r)| r).collect();
+                StreamPiecesIter::Interleave {
+                    all,
+                    seen: HashSet::new(),
+                    lengths,
+                }
+            }
         }
     }
 
@@ -322,6 +397,7 @@ pub struct FileStream {
     allow_dirty: bool,
     activity: Arc<StreamActivity>,
     last_poll_sync_ms: u64,
+    evict_err_retries: u8,
 
     // file params
     file_len: u64,
@@ -559,7 +635,10 @@ impl AsyncRead for FileStream {
                 )));
             }
             ReadAttempt::Evicted(err) => (bytes_to_read, Err(err)),
-            ReadAttempt::Done(n) => (n, Ok(())),
+            ReadAttempt::Done(n) => {
+                self.evict_err_retries = 0;
+                (n, Ok(()))
+            }
             ReadAttempt::NeedDiskRead(n) => {
                 let buf = &mut tbuf.initialize_unfilled()[..n];
                 let disk_res = poll_try_io!(self.torrent.with_storage_and_file(
@@ -586,11 +665,34 @@ impl AsyncRead for FileStream {
                     error = %err,
                     "evicted piece miss during stream read; re-queueing"
                 );
-                let _ = self.torrent.evict_pieces(&[current.id]);
-                self.streams
-                    .register_waker(self.stream_id, cx.waker().clone(), false);
-                self.torrent.wake_downloaders();
-                return Poll::Pending;
+                match self.torrent.evict_pieces(&[current.id]) {
+                    Ok(_) => {
+                        self.evict_err_retries = 0;
+                        self.streams
+                            .register_waker(self.stream_id, cx.waker().clone(), false);
+                        self.torrent.wake_downloaders();
+                        return Poll::Pending;
+                    }
+                    Err(evict_err) => {
+                        if self.evict_err_retries < MAX_EVICT_ERR_RETRIES {
+                            self.evict_err_retries = self.evict_err_retries.saturating_add(1);
+                            debug!(
+                                stream_id = self.stream_id,
+                                piece_id = %current.id,
+                                retries = self.evict_err_retries,
+                                error = %evict_err,
+                                "evict_pieces failed during stream read; retrying"
+                            );
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        self.evict_err_retries = 0;
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "evicted piece requeue failed; torrent paused or busy",
+                        )));
+                    }
+                }
             }
             return Poll::Ready(Err(std::io::Error::other(err)));
         }
@@ -801,6 +903,7 @@ impl ManagedTorrent {
             allow_dirty,
             activity: Arc::clone(&activity),
             last_poll_sync_ms: now_ms,
+            evict_err_retries: 0,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -910,6 +1013,7 @@ impl FileStream {
         self.activity.last_poll_ms.store(now_ms, Ordering::SeqCst);
         self.last_poll_sync_ms = now_ms;
         self.activity.parked.store(false, Ordering::Release);
+        self.evict_err_retries = 0;
         self.position = new_pos;
         if let Some(mut entry) = self.streams.streams.get_mut(&self.stream_id) {
             let vm = entry.value_mut();
@@ -1264,5 +1368,97 @@ mod tests {
         ));
         // Advancing within the same piece (128 KiB -> 512 KiB, abs 3 MiB) does not cross.
         assert!(!crossed_piece_boundary(abs, 128 * 1024, 512 * 1024, dpl));
+    }
+
+    #[test]
+    fn iter_next_pieces_single_stream_fast_path_and_empty_when_all_parked() {
+        let total_len = 64 * 1024 * 1024u64;
+        let lengths = Lengths::new(total_len, 4 * 1024 * 1024).expect("lengths");
+        let streams = TorrentStreams::default();
+        let now_ms = super::super::live::peer::stats::atomic::monotonic_now_ms();
+
+        // 0 streams -> Empty
+        assert!(streams.iter_next_pieces(&lengths).next().is_none());
+
+        // 1 unparked stream -> Single fast path
+        let mut s1 = make_test_stream_state(total_len, 0, true, None, now_ms);
+        s1.max_end = Some(8 * 1024 * 1024);
+        streams.streams.insert(1, s1);
+        let single: Vec<u32> = streams
+            .iter_next_pieces(&lengths)
+            .map(|p| p.get())
+            .collect();
+        assert_eq!(single, vec![0, 1]);
+
+        // All parked -> Empty
+        streams
+            .streams
+            .get(&1)
+            .unwrap()
+            .activity
+            .parked
+            .store(true, Ordering::Release);
+        assert!(streams.iter_next_pieces(&lengths).next().is_none());
+
+        // 2 unparked streams -> Interleave newest-first with dedup
+        streams
+            .streams
+            .get(&1)
+            .unwrap()
+            .activity
+            .parked
+            .store(false, Ordering::Release);
+        let mut s2 = make_test_stream_state(total_len, 4 * 1024 * 1024, true, None, now_ms);
+        s2.max_end = Some(12 * 1024 * 1024);
+        streams.streams.insert(2, s2);
+        let interleaved: Vec<u32> = streams
+            .iter_next_pieces(&lengths)
+            .map(|p| p.get())
+            .collect();
+        assert_eq!(interleaved, vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn is_bounded_preload_only_distinguishes_preload_from_playback() {
+        let total_len = 64 * 1024 * 1024u64;
+        let streams = TorrentStreams::default();
+        let now_ms = super::super::live::peer::stats::atomic::monotonic_now_ms();
+
+        // Empty -> false
+        assert!(!streams.is_bounded_preload_only());
+
+        // Bounded only -> true
+        let mut s1 = make_test_stream_state(total_len, 0, false, None, now_ms);
+        s1.max_end = Some(16 * 1024 * 1024);
+        streams.streams.insert(1, s1);
+        assert!(streams.is_bounded_preload_only());
+
+        // Mixed (bounded + unparked playback) -> false
+        streams.streams.insert(
+            2,
+            make_test_stream_state(total_len, 0, true, None, now_ms),
+        );
+        assert!(!streams.is_bounded_preload_only());
+
+        // Parked playback + active bounded preload -> true
+        streams
+            .streams
+            .get(&2)
+            .unwrap()
+            .activity
+            .parked
+            .store(true, Ordering::Release);
+        assert!(streams.is_bounded_preload_only());
+
+        // Only unparked playback -> false
+        streams.streams.remove(&1);
+        streams
+            .streams
+            .get(&2)
+            .unwrap()
+            .activity
+            .parked
+            .store(false, Ordering::Release);
+        assert!(!streams.is_bounded_preload_only());
     }
 }

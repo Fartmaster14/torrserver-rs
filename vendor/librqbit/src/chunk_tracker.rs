@@ -270,6 +270,16 @@ impl ChunkTracker {
             .unwrap_or(false)
     }
 
+    /// Returns the number of downloaded 16 KiB chunks in `piece` (all chunks if `have`).
+    pub fn downloaded_chunks_count(&self, piece: ValidPieceIndex) -> usize {
+        if self.is_piece_have(piece) {
+            return self.lengths.chunks_per_piece(piece) as usize;
+        }
+        self.chunk_status
+            .get(self.lengths.chunk_range(piece))
+            .map_or(0, |s| s.count_ones())
+    }
+
     pub fn contiguous_downloaded_bytes(
         &self,
         piece_id: ValidPieceIndex,
@@ -862,5 +872,46 @@ mod tests {
             ct.contiguous_downloaded_bytes(p0, 777),
             (piece_len - 777) as usize
         );
+    }
+
+    #[test]
+    fn downloaded_chunks_count_tracks_partial_and_have_pieces() {
+        use super::Piece;
+        let piece_len = CHUNK_SIZE * 4;
+        let last_piece_len = CHUNK_SIZE * 2 + 123;
+        let total_len = piece_len as u64 + last_piece_len as u64;
+        let l = Lengths::new(total_len, piece_len).unwrap();
+        let files = vec![FileInfo {
+            relative_filename: "0".into(),
+            offset_in_torrent: 0,
+            piece_range: 0..2,
+            len: total_len,
+            attrs: Default::default(),
+        }];
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.get_mut(0..2).unwrap().fill(true);
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        let p0 = l.validate_piece_index(0).unwrap();
+        let p1 = l.validate_piece_index(1).unwrap();
+        let buf = [0u8; CHUNK_SIZE as usize];
+
+        assert_eq!(ct.downloaded_chunks_count(p0), 0);
+        assert_eq!(ct.downloaded_chunks_count(p1), 0);
+
+        ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE, &buf));
+        assert_eq!(ct.downloaded_chunks_count(p0), 1);
+        ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE * 3, &buf));
+        assert_eq!(ct.downloaded_chunks_count(p0), 2);
+        // Marking same chunk again does not double-count.
+        ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE, &buf));
+        assert_eq!(ct.downloaded_chunks_count(p0), 2);
+
+        ct.mark_piece_downloaded(p0);
+        assert_eq!(ct.downloaded_chunks_count(p0), 4);
+        // `have` reports all chunks even when chunk_status bits were never set.
+        ct.mark_piece_downloaded(p1);
+        assert_eq!(ct.downloaded_chunks_count(p1), 3);
     }
 }

@@ -118,6 +118,340 @@ use super::{
     utils::{TimedExistence, timeit},
 };
 
+const RAM_SHA1_OFFLOAD_MIN_PIECE_BYTES: u32 = 512 * 1024;
+
+static RAM_SHA1_SEMAPHORE: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| {
+    let permits = (std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        / 2)
+        .clamp(2, 4);
+    Arc::new(Semaphore::new(permits))
+});
+
+fn requeue_aborted_checking_piece(state: &TorrentStateLive, piece_index: ValidPieceIndex) {
+    let requeued = {
+        let mut g = state.lock_write("requeue_aborted_check");
+        g.get_pieces_mut()
+            .ok()
+            .is_some_and(|pt| pt.requeue_checking_piece(piece_index))
+    };
+    if requeued {
+        let _piece_guard = state.per_piece_locks[piece_index.get_usize()].write();
+        state.files.discard_abandoned_piece(piece_index);
+        drop(_piece_guard);
+        state.new_pieces_notify.notify_waiters();
+    }
+}
+
+struct OwnedCheckingPieceGuard {
+    state: Arc<TorrentStateLive>,
+    piece_index: ValidPieceIndex,
+    armed: bool,
+}
+
+impl OwnedCheckingPieceGuard {
+    fn new(state: Arc<TorrentStateLive>, piece_index: ValidPieceIndex) -> Self {
+        Self {
+            state,
+            piece_index,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedCheckingPieceGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            requeue_aborted_checking_piece(&self.state, self.piece_index);
+        }
+    }
+}
+
+fn write_chunk_and_mark(
+    state: &TorrentStateLive,
+    addr: PeerHandle,
+    counters: &AtomicPeerCounters,
+    piece: &Piece<ByteBuf<'_>>,
+    chunk_info: &ChunkInfo,
+) -> anyhow::Result<Option<crate::piece_tracker::CoopCompletion>> {
+    // Acquire per-piece read lock strictly before `_locked` (unidirectional per_piece -> _locked)
+    // so stealing (which takes `per_piece_locks[p].try_write()`) is blocked while we check & write.
+    let ppl_guard = state
+        .per_piece_locks
+        .get(piece.index as usize)
+        .map(|l| l.read());
+
+    {
+        let g = state.lock_read("check_steal");
+        if !g.get_pieces()?.can_accept_chunk(chunk_info.piece_index, addr) {
+            debug!(
+                "in-flight piece {} not accepted for {}",
+                chunk_info.piece_index, addr
+            );
+            return Ok(None);
+        }
+    }
+
+    if !cfg!(feature = "_disable_disk_write_net_benchmark") {
+        match state.file_ops().write_chunk(addr, piece, chunk_info) {
+            Ok(()) => {}
+            Err(e) => {
+                error!(
+                    id = state.shared.id,
+                    info_hash = ?state.shared.info_hash,
+                    "FATAL: error writing chunk to disk: {e:#}"
+                );
+                return state.on_fatal_error(e).map(|()| None);
+            }
+        };
+    }
+
+    let (completion, notify_dirty) = {
+        let mut g = state.lock_write("mark_chunk_downloaded");
+        let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
+        trace!(?piece, chunk_marking_result=?chunk_marking_result);
+
+        match chunk_marking_result {
+            Some(ChunkMarkingResult::Completed) => {
+                counters.record_useful_chunk();
+                trace!("piece={} done, will write and checksum", piece.index);
+                // Remove from inflight and record in `checking` to prevent steals/stranding during hash check.
+                (
+                    g.get_pieces_mut()?
+                        .take_inflight_with_coop_owners(chunk_info.piece_index),
+                    true,
+                )
+            }
+            Some(ChunkMarkingResult::PreviouslyCompleted) => {
+                debug!("piece={} was done by someone else, ignoring", piece.index);
+                return Ok(None);
+            }
+            Some(ChunkMarkingResult::NotCompleted) => {
+                counters.record_useful_chunk();
+                (None, true)
+            }
+            None => {
+                anyhow::bail!(
+                    "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
+                    piece
+                );
+            }
+        }
+    };
+
+    drop(ppl_guard);
+
+    if notify_dirty && state.streams.has_dirty_waiters() {
+        state.streams.wake_streams_on_chunk_downloaded(
+            chunk_info.piece_index,
+            chunk_info.offset,
+            chunk_info.size,
+            &state.lengths,
+        );
+    }
+
+    Ok(completion)
+}
+
+fn finalize_completed_piece(
+    mut checking_guard: OwnedCheckingPieceGuard,
+    addr: PeerHandle,
+    counters: &AtomicPeerCounters,
+    completion: crate::piece_tracker::CoopCompletion,
+) -> anyhow::Result<()> {
+    let state = Arc::clone(&checking_guard.state);
+    let piece_index = checking_guard.piece_index;
+    let index = piece_index.get();
+    let (full_piece_download_time, coop_owners) = completion;
+
+    for &(owner, _, _) in &coop_owners {
+        if owner != addr {
+            let _ = state.peers.with_live_mut(
+                owner,
+                "cancel_completed_coop",
+                |live| live.cancel_inflight_requests_for_piece(piece_index),
+            );
+        }
+    }
+
+    let check_res = match state.file_ops().check_piece(piece_index) {
+        Ok(valid) => valid,
+        Err(err) => {
+            if state.cancellation_token.is_cancelled() {
+                checking_guard.disarm();
+                debug!(piece = index, error = %err, "piece check aborted due to cancellation");
+                return Ok(());
+            }
+            return Err(err).with_context(|| format!("error checking piece={index}"));
+        }
+    };
+
+    match check_res {
+        true => {
+            {
+                let mut g = state.lock_write("mark_piece_downloaded");
+                match g.get_pieces_mut() {
+                    Err(Error::ChunkTrackerEmpty) => {
+                        checking_guard.disarm();
+                        debug!(piece = index, "chunk tracker empty on piece completion");
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(pt) => {
+                        if !pt.take_checking(piece_index) {
+                            checking_guard.disarm();
+                            debug!(piece = index, "stale piece hash-ok ignored");
+                            return Ok(());
+                        }
+                        pt.mark_piece_hash_ok(piece_index);
+                        checking_guard.disarm();
+                    }
+                }
+            }
+
+            // Global piece counters.
+            let piece_len = state.lengths.piece_length(piece_index) as u64;
+            state
+                .stats
+                .downloaded_and_checked_bytes
+                .fetch_add(piece_len, Ordering::Release);
+            state
+                .stats
+                .downloaded_and_checked_pieces
+                .fetch_add(1, Ordering::Release);
+            state
+                .stats
+                .have_bytes
+                .fetch_add(piece_len, Ordering::Relaxed);
+            #[allow(clippy::cast_possible_truncation)]
+            state.stats.total_piece_download_ms.fetch_add(
+                full_piece_download_time.as_millis() as u64,
+                Ordering::Relaxed,
+            );
+
+            // Per-peer piece counters: require a meaningful chunk contribution on co-op
+            // pieces (`>= 8` chunks or `>= ~15%` of piece) before crediting speed.
+            let total_chunks = state.lengths.chunks_per_piece(piece_index) as usize;
+            let qualifies_coop_credit =
+                |chunks: usize| chunks >= 8 || chunks.saturating_mul(7) >= total_chunks;
+            if let Some(&(_, elapsed, chunks)) =
+                coop_owners.iter().find(|&&(owner, _, _)| owner == addr)
+            {
+                if qualifies_coop_credit(chunks) {
+                    counters.on_piece_completed(piece_len, elapsed);
+                }
+            } else {
+                counters.on_piece_completed(piece_len, full_piece_download_time);
+            }
+            let owner_count = coop_owners.len().max(1) as u64;
+            for &(owner, owner_elapsed, owner_chunks) in &coop_owners {
+                if owner != addr && qualifies_coop_credit(owner_chunks) {
+                    state.peers.with_peer(owner, |p| {
+                        p.stats
+                            .counters
+                            .on_piece_completed(piece_len / owner_count, owner_elapsed);
+                    });
+                }
+            }
+            state.peers.reset_peer_backoff(addr);
+
+            trace!(piece = index, "successfully downloaded and verified");
+
+            state.on_piece_completed(piece_index)?;
+
+            state.transmit_haves(piece_index);
+        }
+        false => {
+            let was_coop = coop_owners.len() > 1;
+            {
+                let mut g = state.lock_write("mark_piece_broken");
+                match g.get_pieces_mut() {
+                    Err(Error::ChunkTrackerEmpty) => {
+                        checking_guard.disarm();
+                        debug!(piece = index, "chunk tracker empty on piece hash failure");
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(pt) => {
+                        if !pt.take_checking(piece_index) {
+                            checking_guard.disarm();
+                            debug!(piece = index, "stale piece hash-fail ignored");
+                            return Ok(());
+                        }
+                        pt.mark_piece_hash_failed(piece_index, was_coop);
+                        checking_guard.disarm();
+                    }
+                }
+            }
+            if !was_coop {
+                warn!(
+                    id = state.shared.id,
+                    info_hash = ?state.shared.info_hash,
+                    ?addr,
+                    piece = index,
+                    "banning peer IP for corrupt single-peer piece checksum"
+                );
+                let mut banned = state.banned_ips.write();
+                if banned.len() < peers::MAX_TRACKED_PEERS_PER_TORRENT {
+                    banned.insert(addr.ip());
+                }
+            } else {
+                warn!(
+                    id = state.shared.id,
+                    info_hash = ?state.shared.info_hash,
+                    ?addr,
+                    "checksum for piece={} did not validate. disconnecting peer.", index
+                );
+            }
+            let _piece_guard = state.per_piece_locks[piece_index.get_usize()].write();
+            state.files.discard_abandoned_piece(piece_index);
+            drop(_piece_guard);
+            state.new_pieces_notify.notify_waiters();
+            anyhow::bail!("i am probably a bogus peer. dying.")
+        }
+    }
+    Ok(())
+}
+
+fn spawn_detached_ram_sha1_finalize(
+    guard: OwnedCheckingPieceGuard,
+    addr: PeerHandle,
+    counters: Arc<AtomicPeerCounters>,
+    completion: crate::piece_tracker::CoopCompletion,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let permit = RAM_SHA1_SEMAPHORE
+            .clone()
+            .acquire_owned()
+            .await
+            .context("sha1 semaphore closed")?;
+        let state_for_err = Arc::clone(&guard.state);
+        let piece_index = guard.piece_index;
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            finalize_completed_piece(guard, addr, &counters, completion)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join_err) => {
+                warn!(
+                    piece = piece_index.get(),
+                    error = %join_err,
+                    "piece checksum blocking task failed"
+                );
+                requeue_aborted_checking_piece(&state_for_err, piece_index);
+                Err(join_err).context("piece checksum task panicked")
+            }
+        }
+    })
+}
+
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
     BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
 }
@@ -2072,6 +2406,7 @@ impl PeerHandler {
                 let coop_multi_peer =
                     self.state.peers.stats.live.load(Ordering::Relaxed) >= 2;
                 let head_start_chunk = self.state.streams.head_chunk_offset(&self.state.lengths);
+                let bounded_preload_only = self.state.streams.is_bounded_preload_only();
                 let acquired = pieces.acquire_streaming_chunks(
                     AcquireRequest {
                         peer: self.addr,
@@ -2090,6 +2425,7 @@ impl PeerHandler {
                     coop_multi_peer,
                     self.state.files.max_inflight_pieces(),
                     head_start_chunk,
+                    bounded_preload_only,
                     |p| self.state.files.allow_piece_acquire(p),
                     |ci| live.has_inflight_request(ci),
                 );
@@ -2917,236 +3253,55 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
 
-        fn write_to_disk(
-            state: &TorrentStateLive,
-            addr: PeerHandle,
-            counters: &AtomicPeerCounters,
-            piece: &Piece<ByteBuf<'_>>,
-            chunk_info: &ChunkInfo,
-        ) -> anyhow::Result<()> {
-            let index = piece.index;
-
-            // If someone stole the piece by now, ignore it.
-            // However if they didn't, don't let them steal it while we are writing.
-            // So that by the time we are done writing AND if it was the last piece,
-            // we can actually checksum etc.
-            // Otherwise it might get into some weird state.
-            let ppl_guard = {
-                let g = state.lock_read("check_steal");
-
-                let ppl = state
-                    .per_piece_locks
-                    .get(piece.index as usize)
-                    .map(|l| l.read());
-
-                if !g.get_pieces()?.can_accept_chunk(chunk_info.piece_index, addr) {
-                    debug!(
-                        "in-flight piece {} not accepted for {}",
-                        chunk_info.piece_index, addr
-                    );
-                    return Ok(());
-                }
-
-                ppl
-            };
-
-            // While we hold per piece lock, noone can steal it.
-            // So we can proceed writing knowing that the piece is ours now and will still be by the time
-            // the write is finished.
-            //
-
-            if !cfg!(feature = "_disable_disk_write_net_benchmark") {
-                match state.file_ops().write_chunk(addr, piece, chunk_info) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        error!(
-                            id = state.shared.id,
-                            info_hash = ?state.shared.info_hash,
-                            "FATAL: error writing chunk to disk: {e:#}"
-                        );
-                        return state.on_fatal_error(e);
-                    }
-                };
-            }
-
-            let (completion, notify_dirty) = {
-                let mut g = state.lock_write("mark_chunk_downloaded");
-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
-                trace!(?piece, chunk_marking_result=?chunk_marking_result);
-
-                match chunk_marking_result {
-                    Some(ChunkMarkingResult::Completed) => {
-                        counters.record_useful_chunk();
-                        trace!("piece={} done, will write and checksum", piece.index);
-                        // Remove from inflight to prevent others from stealing it during hash check.
-                        (
-                            g.get_pieces_mut()?
-                                .take_inflight_with_coop_owners(chunk_info.piece_index),
-                            true,
-                        )
-                    }
-                    Some(ChunkMarkingResult::PreviouslyCompleted) => {
-                        debug!("piece={} was done by someone else, ignoring", piece.index);
-                        return Ok(());
-                    }
-                    Some(ChunkMarkingResult::NotCompleted) => {
-                        counters.record_useful_chunk();
-                        (None, true)
-                    }
-                    None => {
-                        anyhow::bail!(
-                            "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
-                            piece
-                        );
-                    }
-                }
-            };
-
-            // We don't care about per piece lock anymore, as it's removed from inflight pieces.
-            // It shouldn't impact perf anyway, but dropping just in case.
-            drop(ppl_guard);
-
-            if notify_dirty && state.streams.has_dirty_waiters() {
-                state.streams.wake_streams_on_chunk_downloaded(
-                    chunk_info.piece_index,
-                    chunk_info.offset,
-                    chunk_info.size,
-                    &state.lengths,
-                );
-            }
-
-            let (full_piece_download_time, coop_owners) = match completion {
-                Some(res) => res,
-                None => return Ok(()),
-            };
-            for &(owner, _, _) in &coop_owners {
-                if owner != addr {
-                    let _ = state.peers.with_live_mut(
-                        owner,
-                        "cancel_completed_coop",
-                        |live| live.cancel_inflight_requests_for_piece(chunk_info.piece_index),
-                    );
+        if self.state.files.supports_piece_eviction() {
+            let completion =
+                write_chunk_and_mark(&self.state, self.addr, &self.counters, &piece, &chunk_info)
+                    .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+            if let Some(completion) = completion {
+                let guard =
+                    OwnedCheckingPieceGuard::new(Arc::clone(&self.state), chunk_info.piece_index);
+                if self.state.lengths.piece_length(chunk_info.piece_index)
+                    >= RAM_SHA1_OFFLOAD_MIN_PIECE_BYTES
+                {
+                    let counters = Arc::clone(&self.counters);
+                    let addr = self.addr;
+                    let finalize_handle =
+                        spawn_detached_ram_sha1_finalize(guard, addr, counters, completion);
+                    finalize_handle
+                        .await
+                        .context("piece finalization task panicked")?
+                        .with_context(|| {
+                            format!("error processing received chunk {chunk_info:?}")
+                        })?;
+                } else {
+                    finalize_completed_piece(guard, self.addr, &self.counters, completion)
+                        .with_context(|| {
+                            format!("error processing received chunk {chunk_info:?}")
+                        })?;
                 }
             }
-
-            match state
-                .file_ops()
-                .check_piece(chunk_info.piece_index)
-                .with_context(|| format!("error checking piece={index}"))?
-            {
-                true => {
-                    {
-                        let mut g = state.lock_write("mark_piece_downloaded");
-                        g.get_pieces_mut()?
-                            .mark_piece_hash_ok(chunk_info.piece_index);
-                    }
-
-                    // Global piece counters.
-                    let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
-                    state
-                        .stats
-                        .downloaded_and_checked_bytes
-                        // This counter is used to compute "is_finished", so using
-                        // stronger ordering.
-                        .fetch_add(piece_len, Ordering::Release);
-                    state
-                        .stats
-                        .downloaded_and_checked_pieces
-                        // This counter is used to compute "is_finished", so using
-                        // stronger ordering.
-                        .fetch_add(1, Ordering::Release);
-                    state
-                        .stats
-                        .have_bytes
-                        .fetch_add(piece_len, Ordering::Relaxed);
-                    #[allow(clippy::cast_possible_truncation)]
-                    state.stats.total_piece_download_ms.fetch_add(
-                        full_piece_download_time.as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-
-                    // Per-peer piece counters: require a meaningful chunk contribution on co-op
-                    // pieces (`>= 8` chunks or `>= ~15%` of piece) before crediting speed.
-                    let total_chunks = state.lengths.chunks_per_piece(chunk_info.piece_index) as usize;
-                    let qualifies_coop_credit = |chunks: usize| {
-                        chunks >= 8 || chunks.saturating_mul(7) >= total_chunks
-                    };
-                    if let Some(&(_, elapsed, chunks)) =
-                        coop_owners.iter().find(|&&(owner, _, _)| owner == addr)
-                    {
-                        if qualifies_coop_credit(chunks) {
-                            counters.on_piece_completed(piece_len, elapsed);
-                        }
-                    } else {
-                        counters.on_piece_completed(piece_len, full_piece_download_time);
-                    }
-                    let owner_count = coop_owners.len().max(1) as u64;
-                    for &(owner, owner_elapsed, owner_chunks) in &coop_owners {
-                        if owner != addr && qualifies_coop_credit(owner_chunks) {
-                            state.peers.with_peer(owner, |p| {
-                                p.stats.counters.on_piece_completed(
-                                    piece_len / owner_count,
-                                    owner_elapsed,
-                                );
-                            });
-                        }
-                    }
-                    state.peers.reset_peer_backoff(addr);
-
-                    trace!(piece = index, "successfully downloaded and verified");
-
-                    state.on_piece_completed(chunk_info.piece_index)?;
-
-                    state.transmit_haves(chunk_info.piece_index);
-                }
-                false => {
-                    let was_coop = coop_owners.len() > 1;
-                    if !was_coop {
-                        warn!(
-                            id = state.shared.id,
-                            info_hash = ?state.shared.info_hash,
-                            ?addr,
-                            piece = index,
-                            "banning peer IP for corrupt single-peer piece checksum"
-                        );
-                        let mut banned = state.banned_ips.write();
-                        if banned.len() < peers::MAX_TRACKED_PEERS_PER_TORRENT {
-                            banned.insert(addr.ip());
-                        }
-                    } else {
-                        warn!(
-                            id = state.shared.id,
-                            info_hash = ?state.shared.info_hash,
-                            ?addr,
-                            "checksum for piece={} did not validate. disconnecting peer.", index
-                        );
-                    }
-                    state
-                        .lock_write("mark_piece_broken")
-                        .get_pieces_mut()?
-                        .mark_piece_hash_failed(chunk_info.piece_index, was_coop);
-                    let _piece_guard = state.per_piece_locks[chunk_info.piece_index.get_usize()].write();
-                    state.files.discard_abandoned_piece(chunk_info.piece_index);
-                    drop(_piece_guard);
-                    state.new_pieces_notify.notify_waiters();
-                    anyhow::bail!("i am probably a bogus peer. dying.")
-                }
-            };
-            Ok(())
-        }
-
-        let write_res = if self.state.files.supports_piece_eviction() {
-            write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
         } else {
-            self.state
+            let state = Arc::clone(&self.state);
+            let addr = self.addr;
+            let counters = &self.counters;
+            state
                 .shared
                 .spawner
                 .block_in_place_with_semaphore(|| {
-                    write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
+                    if let Some(completion) =
+                        write_chunk_and_mark(&state, addr, counters, &piece, &chunk_info)?
+                    {
+                        let guard = OwnedCheckingPieceGuard::new(
+                            Arc::clone(&state),
+                            chunk_info.piece_index,
+                        );
+                        finalize_completed_piece(guard, addr, counters, completion)?;
+                    }
+                    Ok::<(), anyhow::Error>(())
                 })
                 .await
-        };
-        write_res.with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+                .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+        }
 
         if self.upload_choke.is_choked() && !self.state.is_upload_disabled() {
             let within_budget = self.effective_uploaded_bytes()
@@ -3765,6 +3920,7 @@ mod stall_rotation_tests {
             true,
             None,
             None,
+            false,
             |_| true,
             |_| false,
         );
@@ -3842,6 +3998,54 @@ mod stall_rotation_tests {
             tokio::time::timeout(Duration::from_millis(50), notified)
                 .await
                 .expect("notification fired between enable() and .await must not be missed");
+        });
+    }
+
+    #[test]
+    fn ram_sha1_offload_threshold_and_detached_task_completes_on_caller_cancel() {
+        assert_eq!(RAM_SHA1_OFFLOAD_MIN_PIECE_BYTES, 512 * 1024);
+        let avail = RAM_SHA1_SEMAPHORE.available_permits();
+        assert!((2..=4).contains(&avail), "unexpected semaphore cap: {avail}");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sem = RAM_SHA1_SEMAPHORE.clone();
+            let held_permits = sem.clone().acquire_many_owned(avail as u32).await.unwrap();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+            let sem_for_task = sem.clone();
+
+            let detached = tokio::spawn(async move {
+                let permit = sem_for_task.acquire_owned().await.unwrap();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let remaining = RAM_SHA1_SEMAPHORE.available_permits();
+                    let _ = done_tx.send(remaining);
+                })
+                .await;
+                res.unwrap();
+            });
+
+            // Drop caller's handle while detached task is waiting on saturated semaphore.
+            drop(detached);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Release permits; detached task must still acquire, run spawn_blocking, and hold permit inside closure.
+            drop(held_permits);
+            let remaining_inside = tokio::time::timeout(Duration::from_secs(2), done_rx)
+                .await
+                .expect("detached task did not complete")
+                .expect("oneshot sender dropped");
+            assert_eq!(
+                remaining_inside,
+                avail - 1,
+                "permit must be held throughout blocking closure"
+            );
+            // Wait briefly for drop of blocking closure to return permit.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(sem.available_permits(), avail);
         });
     }
 }

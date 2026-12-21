@@ -256,7 +256,7 @@ impl ManagedTorrent {
         if let Some(live) = self.try_live() {
             return live.evict_pieces(pieces);
         }
-        Ok(0)
+        Err(anyhow::anyhow!("torrent not live or lock busy"))
     }
 
     pub fn wake_downloaders(&self) {
