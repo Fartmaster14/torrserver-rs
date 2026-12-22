@@ -1632,9 +1632,23 @@ async fn serve_swarm_connection(
         }
         if !served {
             idle = true;
-            match stream.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+            if choked
+                && !profile.never_unchoke
+                && let Some(t) = interested_at
+            {
+                let wait = (t + profile.choke_delay).saturating_duration_since(Instant::now());
+                tokio::select! {
+                    res = stream.read(&mut tmp) => match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+                    },
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            } else {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+                }
             }
         }
     }
@@ -1950,6 +1964,8 @@ struct SwarmIterReport {
     churn_recovery_ms: Option<f64>,
     churn_stalls: usize,
     peak_rss_mib: f64,
+    avg_cpu_pct: f64,
+    peak_cpu_pct: f64,
     verified: bool,
 }
 
@@ -2172,7 +2188,7 @@ async fn run_swarm_tv_iteration(
         }
         swarm.kill_fastest_two();
         let churn = churn_handle.await.ok().and_then(Result::ok);
-        let (peak_rss_mib, _, _) = sampler.finish().await;
+        let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct) = sampler.finish().await;
 
         Ok::<SwarmIterReport, anyhow::Error>(SwarmIterReport {
             cold_ttfb_ms,
@@ -2184,6 +2200,8 @@ async fn run_swarm_tv_iteration(
             churn_recovery_ms: churn.as_ref().and_then(|c| c.recovery_ms),
             churn_stalls: churn.as_ref().map_or(0, |c| c.stalls),
             peak_rss_mib,
+            avg_cpu_pct,
+            peak_cpu_pct,
             verified: verified
                 && churn
                     .as_ref()
@@ -2801,7 +2819,7 @@ async fn run_swarm_for_binary(
         // spawning here would double cost â€” version is filled from iter 0 preload spawn below.
         let tv = run_swarm_tv_iteration(client, bin_path, label, &swarm, playback_secs).await?;
         println!(
-            "    TV: cold_ttfb={:.0}ms cold4={:.0}ms stalls={} (max {:.0}ms) seek_avg={:.0}ms churn_recovery={:?}ms rss={:.1}MiB verified={}",
+            "    TV: cold_ttfb={:.0}ms cold4={:.0}ms stalls={} (max {:.0}ms) seek_avg={:.0}ms churn_recovery={:?}ms rss={:.1}MiB cpu={:.1}%/{:.1}% verified={}",
             tv.cold_ttfb_ms,
             tv.cold_4mib_ms,
             tv.play_stalls,
@@ -2809,6 +2827,8 @@ async fn run_swarm_for_binary(
             tv.seek_ttfbs_ms.iter().sum::<f64>() / tv.seek_ttfbs_ms.len().max(1) as f64,
             tv.churn_recovery_ms.map(|v| v.round()),
             tv.peak_rss_mib,
+            tv.avg_cpu_pct,
+            tv.peak_cpu_pct,
             tv.verified
         );
         tv_iters.push(tv);
@@ -3049,6 +3069,16 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
                 format!(
                     "{:.1} MiB",
                     median_of(r.tv_iters.iter().map(|i| i.peak_rss_mib).collect())
+                )
+            }),
+        ),
+        (
+            "CPU avg / peak (median)",
+            Box::new(|r| {
+                format!(
+                    "{:.1}% / {:.1}%",
+                    median_of(r.tv_iters.iter().map(|i| i.avg_cpu_pct).collect()),
+                    median_of(r.tv_iters.iter().map(|i| i.peak_cpu_pct).collect()),
                 )
             }),
         ),

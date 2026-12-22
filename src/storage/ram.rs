@@ -72,8 +72,10 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+const POOL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 fn compute_max_pooled(effective_cap: u64, piece_len: usize) -> usize {
-    ((effective_cap / piece_len.max(1) as u64) as usize / 4).clamp(2, 16)
+    ((effective_cap / 4).min(POOL_MAX_BYTES) / piece_len.max(1) as u64).clamp(1, 8) as usize
 }
 
 /// Bounded pool of piece buffers to avoid heap fragmentation on embedded devices.
@@ -114,6 +116,10 @@ impl BufferPool {
         if pool.len() < max_pooled {
             pool.push(buf);
         }
+    }
+
+    fn clear_free(&self) {
+        self.free.lock().clear();
     }
 }
 
@@ -249,7 +255,7 @@ impl TorrRamCache {
     pub fn update_reader(&self, stream_id: usize, file_id: usize, position: Option<(u64, u64)>) {
         self.last_reader_activity
             .store(unix_now_secs(), Ordering::Release);
-        let prune_windows = {
+        let (became_empty, prune_windows) = {
             let mut readers = self.readers.write();
             match position {
                 Some((pos, lookahead_bytes)) => {
@@ -267,7 +273,8 @@ impl TorrRamCache {
                     readers.remove(&stream_id);
                 }
             }
-            if self.has_reserved_pieces.load(Ordering::Acquire) {
+            let became_empty = position.is_none() && readers.is_empty();
+            let prune_windows = if self.has_reserved_pieces.load(Ordering::Acquire) {
                 let (dpl, total_pieces, behind, ahead) = self.reader_window_params(readers.len());
                 let mut windows = ReaderWindows::new();
                 for cursor in readers.values() {
@@ -278,8 +285,12 @@ impl TorrRamCache {
                 Some(windows)
             } else {
                 None
-            }
+            };
+            (became_empty, prune_windows)
         };
+        if became_empty {
+            self.pool.clear_free();
+        }
         if let Some(windows) = prune_windows {
             let mut reserved = self.reserved_pieces.lock();
             let slice = windows.as_slice();
@@ -1669,7 +1680,7 @@ mod tests {
     fn clear_empties_buffer_pool_and_update_limits_trims_free_buffers() {
         let piece_len = 64 * 1024u32;
         let total_len = 40 * piece_len as u64;
-        let cap = 32 * piece_len as u64; // max_pooled = (32 / 4).clamp(2, 16) = 8
+        let cap = 32 * piece_len as u64; // (cap/4).min(16 MiB) / 64 KiB = 8
         let lengths = Lengths::new(total_len, piece_len).expect("lengths");
         let cache = TorrRamCache::new(
             Id20::new([0x55; 20]),
@@ -1685,12 +1696,54 @@ mod tests {
         }
         assert_eq!(cache.pool.free.lock().len(), 6);
 
-        // Shrinking capacity below 8 pieces reduces max_pooled to 2 and trims immediately.
+        // Shrinking capacity to 4 pieces reduces max_pooled to (4/4).clamp(1, 8) = 1 and trims immediately.
         cache.update_limits(4 * piece_len as u64, 95);
-        assert_eq!(cache.pool.free.lock().len(), 2);
+        assert_eq!(cache.pool.free.lock().len(), 1);
 
         cache.clear();
         assert!(cache.pool.free.lock().is_empty());
+
+        let mib = 1024 * 1024usize;
+        assert_eq!(compute_max_pooled(2 * 1024 * mib as u64, mib), 8);
+        assert_eq!(compute_max_pooled(2 * 1024 * mib as u64, 4 * mib), 4);
+        assert_eq!(compute_max_pooled(2 * 1024 * mib as u64, 8 * mib), 2);
+        assert_eq!(compute_max_pooled(2 * 1024 * mib as u64, 16 * mib), 1);
+        assert_eq!(compute_max_pooled(32 * mib as u64, mib), 8);
+    }
+
+    #[test]
+    fn last_reader_update_none_clears_free_pool_and_keeps_cached_pieces() {
+        let piece_len = 64 * 1024u32;
+        let total_len = 8 * piece_len as u64;
+        let lengths = Lengths::new(total_len, piece_len).expect("lengths");
+        let cache = TorrRamCache::new(
+            Id20::new([0x57; 20]),
+            lengths,
+            vec![(0, total_len)],
+            8 * piece_len as u64,
+            95,
+        );
+
+        let payload = vec![0xABu8; piece_len as usize];
+        cache.write_at(0, 0, &payload).expect("write p0");
+        cache.mark_piece_completed(lengths.validate_piece_index(0).unwrap());
+
+        let buf = cache.pool.acquire();
+        cache.pool.release(buf);
+        assert_eq!(cache.pool.free.lock().len(), 1);
+
+        cache.update_reader(1, 0, Some((0, piece_len as u64)));
+        cache.update_reader(2, 0, Some((0, piece_len as u64)));
+        // Removing one reader while another remains must not drain free pool.
+        cache.update_reader(1, 0, None);
+        assert_eq!(cache.pool.free.lock().len(), 1);
+        // Removing last reader must drain free pool while keeping cached piece 0 intact.
+        cache.update_reader(2, 0, None);
+        assert!(cache.pool.free.lock().is_empty());
+
+        let mut read_back = vec![0u8; piece_len as usize];
+        cache.read_at(0, 0, &mut read_back).expect("read p0");
+        assert_eq!(read_back, payload);
     }
 
     #[test]

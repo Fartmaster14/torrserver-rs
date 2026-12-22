@@ -631,6 +631,8 @@ pub struct TorrentStateLive {
     finished_notify: Notify,
     new_pieces_notify: Notify,
     stream_seek_epoch: AtomicU64,
+    last_prune_seek_epoch: AtomicU64,
+    last_prune_at_ms: AtomicU64,
     banned_ips: RwLock<HashSet<std::net::IpAddr>>,
 
     down_speed_estimator: SpeedEstimator,
@@ -729,6 +731,8 @@ impl TorrentStateLive {
             )),
             new_pieces_notify: Notify::new(),
             stream_seek_epoch: AtomicU64::new(0),
+            last_prune_seek_epoch: AtomicU64::new(u64::MAX),
+            last_prune_at_ms: AtomicU64::new(0),
             banned_ips: RwLock::new(HashSet::new()),
             peer_queue_tx,
             finished_notify: Notify::new(),
@@ -1520,7 +1524,24 @@ impl TorrentStateLive {
         }
     }
 
+    fn should_skip_prune(&self, seek_epoch: u64, now_ms: u64) -> bool {
+        let prev_epoch = self.last_prune_seek_epoch.load(Ordering::Acquire);
+        let prev_ms = self.last_prune_at_ms.load(Ordering::Acquire);
+        if prev_epoch == seek_epoch && now_ms.saturating_sub(prev_ms) < PRUNE_MIN_INTERVAL_MS {
+            return true;
+        }
+        self.last_prune_seek_epoch
+            .store(seek_epoch, Ordering::Release);
+        self.last_prune_at_ms.store(now_ms, Ordering::Release);
+        false
+    }
+
     fn prune_abandoned_inflight_pieces(&self) {
+        let seek_epoch = self.stream_seek_epoch.load(Ordering::Acquire);
+        let now_ms = peer::stats::atomic::monotonic_now_ms();
+        if self.should_skip_prune(seek_epoch, now_ms) {
+            return;
+        }
         let keep_inflight = |p: ValidPieceIndex, _age: Duration| {
             self.files.is_piece_active_window(p)
         };
@@ -1761,7 +1782,21 @@ impl TorrentStateLive {
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 256;
 const ADAPTIVE_WINDOW_INTERVAL: Duration = Duration::from_millis(500);
 const ADAPTIVE_WINDOW_MIN: usize = 16;
+const PRUNE_MIN_INTERVAL_MS: u64 = 100;
+const IDLE_POLL_MS: u64 = 50;
+const IDLE_POLL_FAR_MS: u64 = 250;
 const UPLOAD_TIT_FOR_TAT_BURST_BYTES: u64 = 100 * 1024;
+
+#[derive(Debug)]
+enum AcquireChunks {
+    Chunks(Vec<ChunkInfo>),
+    Idle { has_priority_piece: bool },
+}
+
+fn ema_peer_avg_time(bps: Option<f64>, piece_len: u32) -> Option<Duration> {
+    bps.filter(|b| *b > 0.0)
+        .map(|b| Duration::from_secs_f64((f64::from(piece_len) / b).min(3600.0)))
+}
 
 #[derive(Debug)]
 pub(crate) struct UploadChokeState {
@@ -1843,6 +1878,10 @@ impl AdaptiveWindowState {
         now.saturating_duration_since(self.last_sample_at) >= ADAPTIVE_WINDOW_INTERVAL
     }
 
+    pub(crate) fn rate_ema_bps(&self) -> Option<f64> {
+        self.rate_ema_bps
+    }
+
     pub(crate) fn pause(&mut self, now: Instant, fetched_bytes: u64) {
         self.last_sample_at = now;
         self.last_fetched_bytes = fetched_bytes;
@@ -1871,6 +1910,12 @@ impl AdaptiveWindowState {
             return None;
         }
 
+        let max_w = max_window.max(1);
+        let min_i = ADAPTIVE_WINDOW_MIN.min(max_w);
+        if inflight_count < min_i && delta_bytes < (min_i as u64) * u64::from(CHUNK_SIZE) {
+            return None;
+        }
+
         let dt_secs = dt.as_secs_f64().max(1e-6);
         let sample_bps = delta_bytes as f64 / dt_secs;
         let ema = match self.rate_ema_bps {
@@ -1879,13 +1924,11 @@ impl AdaptiveWindowState {
         };
         self.rate_ema_bps = Some(ema);
 
-        let max_w = max_window.max(1);
-        let min_w = ADAPTIVE_WINDOW_MIN.min(max_w);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let desired = ((ema / CHUNK_SIZE as f64) * 2.0)
             .round()
-            .clamp(min_w as f64, max_w as f64) as usize;
-        Some(desired.clamp(min_w, max_w))
+            .clamp(min_i as f64, max_w as f64) as usize;
+        Some(desired.clamp(min_i, max_w))
     }
 }
 
@@ -2410,10 +2453,16 @@ impl PeerHandler {
         Ok(())
     }
 
-    fn acquire_next_piece_chunks(&self, max_chunks: usize) -> crate::Result<Option<Vec<ChunkInfo>>> {
+    fn acquire_next_piece_chunks(
+        &self,
+        adaptive: &AdaptiveWindowState,
+        max_chunks: usize,
+    ) -> crate::Result<AcquireChunks> {
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
-            return Ok(None);
+            return Ok(AcquireChunks::Idle {
+                has_priority_piece: true,
+            });
         }
 
         // Release stale in-flight pieces from prior seek positions before reserving new chunks
@@ -2421,6 +2470,12 @@ impl PeerHandler {
         self.state.prune_abandoned_inflight_pieces();
 
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
+        let peer_avg_time = self.counters.average_piece_download_time().or_else(|| {
+            ema_peer_avg_time(
+                adaptive.rate_ema_bps(),
+                self.state.lengths.default_piece_length(),
+            )
+        });
 
         let result = self
             .state
@@ -2442,7 +2497,7 @@ impl PeerHandler {
                 let acquired = pieces.acquire_streaming_chunks(
                     AcquireRequest {
                         peer: self.addr,
-                        peer_avg_time: self.counters.average_piece_download_time(),
+                        peer_avg_time,
                         priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                         file_priorities,
                         file_infos: &self.state.metadata.file_infos,
@@ -2464,19 +2519,29 @@ impl PeerHandler {
 
                 match acquired {
                     Some((_, chunks, AcquireResult::Reserved(_) | AcquireResult::CoopJoined(_))) => {
-                        Ok(Some(chunks))
+                        Ok(AcquireChunks::Chunks(chunks))
                     }
                     Some((piece, chunks, AcquireResult::Stolen { from_peer, .. })) => {
                         if from_peer != self.addr {
                             steal_info = Some((from_peer, piece));
                         }
-                        Ok(Some(chunks))
+                        Ok(AcquireChunks::Chunks(chunks))
                     }
-                    Some((_, _, AcquireResult::NoneAvailable)) | None => Ok(None),
+                    Some((_, _, AcquireResult::NoneAvailable)) | None => {
+                        let has_priority_piece = live.seeder
+                            || self
+                                .state
+                                .streams
+                                .iter_next_pieces(&self.state.lengths)
+                                .take(8)
+                                .any(|p| bf.get(p.get() as usize).is_some_and(|v| *v));
+                        Ok(AcquireChunks::Idle { has_priority_piece })
+                    }
                 }
             })
-            .transpose()
-            .map(|r| r.flatten());
+            .unwrap_or(Ok(AcquireChunks::Idle {
+                has_priority_piece: false,
+            }));
 
         if let Some((from_peer, piece)) = steal_info {
             self.state.peers.on_steal(from_peer, self.addr, piece);
@@ -3096,13 +3161,17 @@ impl PeerHandler {
             let max_batch = self.available_request_slots().max(1);
             let mut new_piece_notify = std::pin::pin!(self.state.new_pieces_notify.notified());
             new_piece_notify.as_mut().enable();
-            let chunks = match self.acquire_next_piece_chunks(max_batch)? {
-                Some(chunks) => chunks,
-                None => {
+            let chunks = match self.acquire_next_piece_chunks(&adaptive, max_batch)? {
+                AcquireChunks::Chunks(chunks) => chunks,
+                AcquireChunks::Idle { has_priority_piece } => {
                     debug!("no pieces to request");
+                    let poll_ms = if has_priority_piece {
+                        IDLE_POLL_MS
+                    } else {
+                        IDLE_POLL_FAR_MS
+                    };
                     match aframe!(tokio::time::timeout(
-                        // Re-check every 50ms while streaming so idle fast seeders promptly hedge stalled Piece 0 chunks.
-                        Duration::from_millis(50),
+                        Duration::from_millis(poll_ms),
                         new_piece_notify
                     ))
                     .await
@@ -3650,13 +3719,13 @@ mod stall_rotation_tests {
 
         // Prime had_inflight_at_start = true with inflight > 0.
         assert_eq!(
-            adaptive.evaluate_at(t0 + Duration::from_millis(500), 0, 1, 256),
+            adaptive.evaluate_at(t0 + Duration::from_millis(500), 0, 16, 256),
             None
         );
 
-        // (a) inflight > 0 + delta_bytes == 0 decays window to 16.
+        // (a) inflight >= 16 + delta_bytes == 0 decays window to 16.
         assert_eq!(
-            adaptive.evaluate_at(t0 + Duration::from_millis(1000), 0, 1, 256),
+            adaptive.evaluate_at(t0 + Duration::from_millis(1000), 0, 16, 256),
             Some(16)
         );
 
@@ -3692,9 +3761,61 @@ mod stall_rotation_tests {
 
         // (d) max_window = 8 clamps cleanly to 8 without panic.
         assert_eq!(
-            adaptive.evaluate_at(t0 + Duration::from_millis(13000), fetched, 1, 8),
+            adaptive.evaluate_at(t0 + Duration::from_millis(13000), fetched, 8, 8),
             Some(8)
         );
+    }
+
+    #[test]
+    fn ema_peer_avg_time_and_adaptive_saturation_gate() {
+        let piece_len = 4 * 1024 * 1024u32;
+        assert_eq!(ema_peer_avg_time(None, piece_len), None);
+        assert_eq!(ema_peer_avg_time(Some(0.0), piece_len), None);
+        assert_eq!(ema_peer_avg_time(Some(-1.0), piece_len), None);
+        // Fast: 8 MiB/s -> 0.5s per 4 MiB piece.
+        assert_eq!(
+            ema_peer_avg_time(Some(8.0 * 1024.0 * 1024.0), piece_len),
+            Some(Duration::from_millis(500))
+        );
+        // Slow: 64 KiB/s -> 64s per 4 MiB piece.
+        assert_eq!(
+            ema_peer_avg_time(Some(64.0 * 1024.0), piece_len),
+            Some(Duration::from_secs(64))
+        );
+        // Clamp: 1 B/s -> 3600s max.
+        assert_eq!(
+            ema_peer_avg_time(Some(1.0), piece_len),
+            Some(Duration::from_secs(3600))
+        );
+
+        let t0 = Instant::now();
+        let mut adaptive = AdaptiveWindowState::new(t0, 0);
+        // Prime busy.
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(500), 0, 24, 256),
+            None
+        );
+        // (3, 32 KiB) -> gated out, no EMA update.
+        assert_eq!(
+            adaptive.evaluate_at(t0 + Duration::from_millis(1000), 32 * 1024, 3, 256),
+            None
+        );
+        assert_eq!(adaptive.rate_ema_bps(), None);
+        // (24, 384 KiB) -> passes gate, updates EMA.
+        let win_after_update =
+            adaptive.evaluate_at(t0 + Duration::from_millis(1500), 384 * 1024, 24, 256);
+        assert!(win_after_update.is_some());
+        let ema1 = adaptive.rate_ema_bps().expect("ema updated");
+        assert!(ema1 > 0.0);
+        // (200, 64 KiB) -> passes gate (inflight >= 16), decays EMA.
+        let _ = adaptive.evaluate_at(
+            t0 + Duration::from_millis(2000),
+            384 * 1024 + 64 * 1024,
+            200,
+            256,
+        );
+        let ema2 = adaptive.rate_ema_bps().expect("ema decayed");
+        assert!(ema2 < ema1, "expected decay: {ema2} < {ema1}");
     }
 
     #[test]
@@ -4187,5 +4308,110 @@ mod stall_rotation_tests {
             );
             assert!(!pt.chunks().is_piece_queued(p1));
         }
+    }
+
+    async fn make_test_live_for_checking_guard() -> (
+        tempfile::TempDir,
+        Arc<crate::Session>,
+        Arc<TorrentStateLive>,
+        ValidPieceIndex,
+        ValidPieceIndex,
+    ) {
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use sha1w::{ISha1, Sha1};
+
+        let piece_len = 1024usize;
+        let data = vec![0x42u8; piece_len * 2];
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece_len) {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            hashes.extend_from_slice(&h.finish());
+        }
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name4:test12:piece lengthi{piece_len}e6:pieces{}:",
+                data.len(),
+                hashes.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hashes);
+        torrent_bytes.extend_from_slice(b"ee");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .expect("session");
+        let added = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add_torrent");
+        let handle = added.into_handle().expect("handle");
+        handle.wait_until_initialized().await.expect("init");
+        let live = handle.live().expect("live");
+        let p0 = live.lengths.validate_piece_index(0).unwrap();
+        let p1 = live.lengths.validate_piece_index(1).unwrap();
+        (dir, session, live, p0, p1)
+    }
+
+    #[tokio::test]
+    async fn prune_throttle_skips_within_100ms_and_bypasses_on_seek_epoch() {
+        let (_tmp, _session, live, _p0, _p1) = make_test_live_for_checking_guard().await;
+        assert!(!live.should_skip_prune(0, 1000));
+        assert!(live.should_skip_prune(0, 1050));
+        assert!(live.should_skip_prune(0, 1099));
+        assert!(!live.should_skip_prune(0, 1100));
+        // Seek epoch bump bypasses 100ms throttle immediately.
+        assert!(!live.should_skip_prune(1, 1101));
+        assert!(live.should_skip_prune(1, 1150));
+    }
+
+    #[tokio::test]
+    async fn acquire_next_piece_chunks_returns_priority_idle_when_choked() {
+        let (_tmp, _session, live, _p0, _p1) = make_test_live_for_checking_guard().await;
+        let (tx, _rx) = unbounded_channel();
+        let handler = PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new(PeerFlowControl::new(256)),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: "127.0.0.1:6889".parse().unwrap(),
+            incoming: false,
+            tx,
+            first_message_received: AtomicBool::new(false),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        };
+        let adaptive = AdaptiveWindowState::new(Instant::now(), 0);
+        assert!(handler.is_choked());
+        let res = (&handler)
+            .acquire_next_piece_chunks(&adaptive, 64)
+            .expect("acquire ok");
+        assert!(matches!(
+            res,
+            AcquireChunks::Idle {
+                has_priority_piece: true
+            }
+        ));
     }
 }

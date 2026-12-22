@@ -2931,8 +2931,8 @@ impl TorrEngine {
 
             let lookahead_for = |span: u64| {
                 piece_len
-                    .saturating_mul(8)
-                    .clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
+                    .saturating_mul(16)
+                    .clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
                     .min(span)
             };
 
@@ -3646,7 +3646,7 @@ fn build_session_options(
         peer_opts: Some(PeerConnectionOptions {
             connect_timeout: Some(Duration::from_secs(timeout_secs.min(4))),
             read_write_timeout: Some(Duration::from_secs(timeout_secs.clamp(5, 10))),
-            keep_alive_interval: Some(Duration::from_secs(10)),
+            keep_alive_interval: None,
             max_request_window: Some(256),
         }),
     });
@@ -7494,5 +7494,43 @@ mod tests {
 
         drop(dirty_stream);
         engine.stop().await;
+    }
+
+    #[test]
+    fn build_session_options_leaves_keep_alive_interval_none() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        };
+        let sets = BTSets::default();
+        let ram_factory = TorrRamStorageFactory::new(
+            sets.cache_size.max(64 * 1024 * 1024) as u64,
+            sets.reader_read_a_head as u8,
+        );
+        let opts = build_session_options(&cfg, &sets, &ram_factory, false, None, &[]);
+        let peer_opts = opts
+            .connect
+            .expect("connect options")
+            .peer_opts
+            .expect("peer options");
+        assert_eq!(peer_opts.keep_alive_interval, None);
     }
 }

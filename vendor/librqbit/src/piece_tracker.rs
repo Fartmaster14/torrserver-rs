@@ -36,6 +36,10 @@ pub struct InflightPiece {
 const SLOW_DRIP_STEAL_MIN_CHUNKS: usize = 32;
 const SLOW_DRIP_STEAL_MIN_ELAPSED: Duration = Duration::from_secs(2);
 const SLOW_DRIP_STEAL_MAX_BPS: u64 = 512 * 1024; // 512 KiB/s (~4 Mbit/s)
+const PRELOAD_COOP_WINDOW: usize = 18;
+const MICRO_HEDGE_FRONTIER_CHUNKS: usize = 8;
+const MICRO_HEDGE_AFTER_FAST: Duration = Duration::from_millis(60);
+const MICRO_HEDGE_AFTER: Duration = Duration::from_millis(100);
 
 /// Result of attempting to acquire a piece.
 #[derive(Debug)]
@@ -254,10 +258,15 @@ impl PieceTracker {
         let head0_incomplete = priority_list
             .first()
             .is_some_and(|&h| !self.chunks.is_piece_have(h));
+        let coop_take = if bounded_preload_only {
+            PRELOAD_COOP_WINDOW
+        } else {
+            3
+        };
         let urgent_candidates: Vec<(usize, ValidPieceIndex)> = priority_list
             .iter()
             .copied()
-            .take(3)
+            .take(coop_take)
             .enumerate()
             .filter(|&(pos, head)| {
                 !self.chunks.is_piece_have(head)
@@ -285,6 +294,12 @@ impl PieceTracker {
             {
                 continue;
             }
+            let first_reserve = !self.inflight.contains_key(&head);
+            if first_reserve
+                && storage_max_inflight.is_some_and(|c| self.inflight.len() >= c.max(2))
+            {
+                continue;
+            }
             if !allow_piece(head) {
                 continue;
             }
@@ -309,7 +324,6 @@ impl PieceTracker {
                 24
             };
             let stripe = target_stripe.min(total_chunks).min(max_chunks).max(min_stripe);
-            let first_reserve = !self.inflight.contains_key(&head);
 
             if !self.shared_head_chunks.contains_key(&head) {
                 let existing = self.inflight.get(&head).cloned();
@@ -342,6 +356,41 @@ impl PieceTracker {
                 None
             };
 
+            // Micro-hedge: on pos == 0 with a known playback cursor and non-slow peer,
+            // opportunistically duplicate stalled frontier chunks owned by another peer
+            // before falling through to Pass 1 up to `stripe`.
+            if let Some(sc) = start_idx
+                && !slow_peer
+            {
+                let micro_hedge_after = if fast_peer {
+                    MICRO_HEDGE_AFTER_FAST
+                } else {
+                    MICRO_HEDGE_AFTER
+                };
+                for ci in lengths
+                    .iter_chunk_infos(head)
+                    .skip(sc)
+                    .chain(lengths.iter_chunk_infos(head).take(sc))
+                    .take(MICRO_HEDGE_FRONTIER_CHUNKS)
+                {
+                    if picked.len() >= stripe {
+                        break;
+                    }
+                    let idx = ci.chunk_index as usize;
+                    if !self.chunks.is_chunk_downloaded(&ci)
+                        && !already_requested(&ci)
+                        && let Some(Some((owner, sent_at))) = slots.get(idx).copied()
+                        && owner != req.peer
+                        && sent_at.elapsed() >= micro_hedge_after
+                    {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some((req.peer, now));
+                        }
+                        picked.push(ci);
+                    }
+                }
+            }
+
             // Pass 1: completely unclaimed and undownloaded chunks (wrap from head_start_chunk on pos == 0)
             let sc = start_idx.unwrap_or(0);
             for ci in lengths
@@ -365,7 +414,15 @@ impl PieceTracker {
             }
 
             // Pass 2: oldest-first hedged re-requesting of stalled chunks (skip slow peers unless head stalled)
-            if picked.is_empty() && (!slow_peer || head_stalled) {
+            let hedge_limit = if pos == 0 && !slow_peer {
+                stripe.min(48)
+            } else {
+                stripe.min(24)
+            };
+            let pass2_budget = hedge_limit
+                .saturating_sub(picked.len())
+                .min(stripe.saturating_sub(picked.len()));
+            if pass2_budget > 0 && picked.len() < stripe && (!slow_peer || head_stalled) {
                 let mut candidates: Vec<(Instant, ChunkInfo)> = lengths
                     .iter_chunk_infos(head)
                     .filter_map(|ci| {
@@ -373,6 +430,7 @@ impl PieceTracker {
                         if !self.chunks.is_chunk_downloaded(&ci)
                             && !already_requested(&ci)
                             && let Some(Some((_owner, sent_at))) = slots.get(idx).copied()
+                            && sent_at != now
                             && sent_at.elapsed() >= hedge_after
                         {
                             Some((sent_at, ci))
@@ -387,17 +445,12 @@ impl PieceTracker {
                     });
                     (far, sent_at)
                 };
-                let hedge_limit = if pos == 0 && !slow_peer {
-                    stripe.min(48)
-                } else {
-                    stripe.min(24)
-                };
-                if hedge_limit > 0 && candidates.len() > hedge_limit {
-                    candidates.select_nth_unstable_by_key(hedge_limit - 1, key_fn);
-                    candidates.truncate(hedge_limit);
+                if candidates.len() > pass2_budget {
+                    candidates.select_nth_unstable_by_key(pass2_budget - 1, key_fn);
+                    candidates.truncate(pass2_budget);
                 }
                 candidates.sort_by_key(key_fn);
-                for (_, ci) in candidates.into_iter().take(hedge_limit) {
+                for (_, ci) in candidates.into_iter().take(pass2_budget) {
                     let idx = ci.chunk_index as usize;
                     if let Some(slot) = slots.get_mut(idx) {
                         *slot = Some((req.peer, now));
@@ -1925,14 +1978,14 @@ mod tests {
         assert_eq!(idxs1, expected_wrap);
 
         // Claim remaining chunks via peer(2) with older timestamp on chunk 100 (far from sc=20)
-        // and slightly newer timestamp on chunk 25 (within 32 of sc=20).
+        // and slightly newer timestamp on chunk 30 (outside 8-chunk micro-hedge frontier, within 32 of sc=20).
         let now = Instant::now();
         let slots = tracker.shared_head_chunks.get_mut(&p0).unwrap();
         for (i, slot) in slots.iter_mut().enumerate() {
             if slot.is_none() {
                 let ts = if i == 100 {
                     now - Duration::from_secs(5)
-                } else if i == 25 {
+                } else if i == 30 {
                     now - Duration::from_secs(1)
                 } else {
                     now - Duration::from_millis(50) // not yet >= 150ms/250ms hedge_after
@@ -1941,7 +1994,7 @@ mod tests {
             }
         }
 
-        // Pass 2 for peer(3) at head_start_chunk = (p0, 20) must prioritize chunk 25 (dist < 32)
+        // Pass 2 for peer(3) at head_start_chunk = (p0, 20) must prioritize chunk 30 (dist < 32)
         // ahead of older chunk 100 (dist >= 32).
         let (_, c3, _) = tracker
             .acquire_streaming_chunks(
@@ -1964,7 +2017,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(c3.len(), 2);
-        assert_eq!(c3[0].chunk_index, 25);
+        assert_eq!(c3[0].chunk_index, 30);
         assert_eq!(c3[1].chunk_index, 100);
     }
 
@@ -2626,15 +2679,24 @@ mod tests {
         let start_idx = 10usize;
         let hedge_limit = 48usize;
 
-        // Seed shared_head_chunks with every chunk claimed by peer(1) and aged past hedge_after.
+        // Seed shared_head_chunks with chunks claimed by peer(1); keep the 8-chunk micro-hedge
+        // frontier fresh so this test isolates Pass 2 select_nth_unstable_by_key ordering.
         tracker.reserve_piece(p0, peer(1));
+        let fresh_now = Instant::now();
         let mut expected_candidates = Vec::with_capacity(total_chunks);
         let mut slots = vec![None; total_chunks];
         for ci in lengths.iter_chunk_infos(p0) {
-            let age_ms = ((ci.chunk_index as u64 * 37) % 1000) * 5;
-            let sent_at = base + Duration::from_millis(age_ms);
-            slots[ci.chunk_index as usize] = Some((peer(1), sent_at));
-            expected_candidates.push((sent_at, ci));
+            let idx = ci.chunk_index as usize;
+            let in_frontier = ((idx + total_chunks - start_idx) % total_chunks)
+                < MICRO_HEDGE_FRONTIER_CHUNKS;
+            if in_frontier {
+                slots[idx] = Some((peer(1), fresh_now));
+            } else {
+                let age_ms = ((ci.chunk_index as u64 * 37) % 1000) * 5;
+                let sent_at = base + Duration::from_millis(age_ms);
+                slots[idx] = Some((peer(1), sent_at));
+                expected_candidates.push((sent_at, ci));
+            }
         }
         tracker.shared_head_chunks.insert(p0, slots);
 
@@ -2675,5 +2737,339 @@ mod tests {
         let got_ids: Vec<u32> = got_chunks.into_iter().map(|ci| ci.chunk_index).collect();
         assert_eq!(got_ids.len(), hedge_limit);
         assert_eq!(got_ids, expected_ids);
+    }
+
+    fn make_test_tracker_256(num_pieces: u32) -> (PieceTracker, Lengths, FileInfos, FilePriorities) {
+        let piece_len = 4 * 1024 * 1024u32;
+        let total_len = piece_len as u64 * num_pieces as u64;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..num_pieces as usize {
+            selected.set(i, true);
+        }
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "4m.mkv".into(),
+            offset_in_torrent: 0,
+            len: total_len,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        (PieceTracker::new(chunks), lengths, file_infos, file_priorities)
+    }
+
+    #[test]
+    fn bounded_preload_only_coops_pos_ge_3_and_honors_storage_max_inflight() {
+        let (mut tracker, lengths, file_infos, file_priorities) = make_test_tracker_256(10);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let p1 = lengths.validate_piece_index(1).unwrap();
+        let p2 = lengths.validate_piece_index(2).unwrap();
+        let p3 = lengths.validate_piece_index(3).unwrap();
+        let p4 = lengths.validate_piece_index(4).unwrap();
+
+        // Reserve p0..p3 so p3 is at pos == 3 and inflight.len() == 4.
+        tracker.reserve_piece(p0, peer(1));
+        tracker.reserve_piece(p1, peer(1));
+        tracker.reserve_piece(p2, peer(1));
+        tracker.reserve_piece(p3, peer(1));
+
+        // Seed unclaimed shared_head_chunks on p3 so a joining peer has chunks to pick.
+        let total = lengths.chunks_per_piece(p3) as usize;
+        tracker.shared_head_chunks.insert(p3, vec![None; total]);
+
+        // With bounded_preload_only = false, pos == 3 is outside urgent window (take(3)),
+        // so peer(2) must not CoopJoin p3 when p0..p2 have no unclaimed slots.
+        let mut slots_full = vec![Some((peer(1), Instant::now())); total];
+        for p in [p0, p1, p2] {
+            tracker.shared_head_chunks.insert(p, slots_full.clone());
+        }
+        let non_preload = tracker.acquire_streaming_chunks(
+            AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: Some(Duration::from_millis(200)),
+                priority_pieces: vec![p0, p1, p2, p3, p4].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| false,
+            },
+            64,
+            true,
+            Some(4),
+            None,
+            false,
+            |_| true,
+            |_| false,
+        );
+        assert!(
+            !matches!(non_preload, Some((p, _, AcquireResult::CoopJoined(_))) if p == p3),
+            "bounded_preload_only=false must not coop-join pos >= 3"
+        );
+
+        // With bounded_preload_only = true, peer(2) must CoopJoin p3 even at inflight.len() == cap.
+        let preload_join = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0, p1, p2, p3, p4].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                64,
+                true,
+                Some(4),
+                None,
+                true,
+                |_| true,
+                |_| false,
+            )
+            .expect("bounded_preload_only=true must coop-join p3");
+        assert_eq!(preload_join.0, p3);
+        assert!(matches!(preload_join.2, AcquireResult::CoopJoined(p) if p == p3));
+
+        // First-reserve on p4 at pos == 4 must be blocked by storage_max_inflight = Some(4).
+        slots_full.iter_mut().for_each(|s| *s = Some((peer(1), Instant::now())));
+        tracker.shared_head_chunks.insert(p3, slots_full);
+        let capped = tracker.acquire_streaming_chunks(
+            AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: Some(Duration::from_millis(200)),
+                priority_pieces: vec![p0, p1, p2, p3, p4].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| false,
+            },
+            64,
+            true,
+            Some(4),
+            None,
+            true,
+            |_| true,
+            |_| false,
+        );
+        assert!(
+            capped.is_none(),
+            "first_reserve must honor storage_max_inflight cap"
+        );
+    }
+
+    #[test]
+    fn micro_hedge_duplicates_stalled_frontier_and_tops_up_pass1() {
+        let (mut tracker, lengths, file_infos, file_priorities) = make_test_tracker_256(2);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let total = lengths.chunks_per_piece(p0) as usize;
+        let now = Instant::now();
+
+        let seed_slots = |owner: PeerHandle, age: Duration, unclaimed_from: usize| {
+            let mut slots = vec![None; total];
+            for slot in slots.iter_mut().take(unclaimed_from) {
+                *slot = Some((owner, now - age));
+            }
+            slots
+        };
+
+        tracker.reserve_piece(p0, peer(1));
+
+        // 1. At 20ms (< 60ms fast threshold): micro-hedge silent, only unclaimed Pass 1 picked.
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(20), 4));
+        let (_, picked_20, _) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("Pass 1 chunks");
+        assert!(picked_20.iter().all(|c| c.chunk_index >= 4));
+
+        // 2. Fast peer at 70ms (>= 60ms): duplicates frontier 0..4 and tops up from Pass 1 (4..8).
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(70), 4));
+        let (_, picked_fast, _) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("micro-hedge + Pass 1");
+        let ids_fast: Vec<u32> = picked_fast.iter().map(|c| c.chunk_index).collect();
+        assert_eq!(ids_fast, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // 3. Unknown-speed peer at 110ms (>= 100ms): duplicates frontier 0..4 and tops up.
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(110), 4));
+        let (_, picked_unk, _) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: None,
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("unknown-speed micro-hedge");
+        assert_eq!(
+            picked_unk.iter().map(|c| c.chunk_index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+
+        // 4. Slow peer: skipped (only unclaimed Pass 1 or head skip).
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(200), 4));
+        let picked_slow = tracker.acquire_streaming_chunks(
+            AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: Some(Duration::from_secs(60)),
+                priority_pieces: vec![p0].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| false,
+            },
+            8,
+            true,
+            None,
+            Some((p0, 0)),
+            false,
+            |_| true,
+            |_| false,
+        );
+        assert!(picked_slow.is_none());
+
+        // 5. Own chunks: never micro-hedged.
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(2), Duration::from_millis(200), 4));
+        let (_, picked_own, _) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("own chunks skip micro-hedge");
+        assert!(picked_own.iter().all(|c| c.chunk_index >= 4));
+
+        // 6. head_start_chunk == None: micro-hedge silent, only unclaimed Pass 1 picked.
+        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(200), 4));
+        let (_, picked_none, _) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                None,
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("no cursor skips micro-hedge");
+        assert!(picked_none.iter().all(|c| c.chunk_index >= 4));
+    }
+
+    #[test]
+    fn micro_hedge_tops_up_pass2_when_no_unclaimed_chunks_remain() {
+        let (mut tracker, lengths, file_infos, file_priorities) = make_test_tracker_256(1);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let total = lengths.chunks_per_piece(p0) as usize;
+        assert_eq!(total, 256);
+
+        let now = Instant::now();
+        tracker.reserve_piece(p0, peer(1));
+        let mut slots = vec![None; total];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let age = if i < 4 {
+                Duration::from_millis(70)
+            } else {
+                Duration::from_millis(500)
+            };
+            *slot = Some((peer(1), now - age));
+        }
+        tracker.shared_head_chunks.insert(p0, slots);
+
+        let (got_piece, got_chunks, got_kind) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                64,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("micro-hedge + Pass 2 top-up");
+        assert_eq!(got_piece, p0);
+        assert!(matches!(got_kind, AcquireResult::CoopJoined(p) if p == p0));
+        let ids: Vec<u32> = got_chunks.iter().map(|c| c.chunk_index).collect();
+        assert_eq!(ids.len(), 48);
+        assert_eq!(&ids[..4], &[0, 1, 2, 3]);
+        let unique: HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 48, "must not duplicate chunks across micro-hedge and Pass 2");
     }
 }
