@@ -182,6 +182,7 @@ impl PieceTracker {
         for &piece in &priority_list {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.is_checking(piece)
                 && (req.peer_has_piece)(piece)
                 && allow_piece(piece)
             {
@@ -193,7 +194,9 @@ impl PieceTracker {
         let found = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .find(|&piece| (req.peer_has_piece)(piece) && allow_piece(piece));
+            .find(|&piece| {
+                !self.is_checking(piece) && (req.peer_has_piece)(piece) && allow_piece(piece)
+            });
 
         if let Some(piece) = found {
             return self.reserve_piece(piece, req.peer);
@@ -258,6 +261,7 @@ impl PieceTracker {
             .enumerate()
             .filter(|&(pos, head)| {
                 !self.chunks.is_piece_have(head)
+                    && !self.is_checking(head)
                     && (self.inflight.contains_key(&head) || self.chunks.is_piece_queued(head))
                     && !self.no_coop_pieces.contains(&head)
                     && (lengths.chunks_per_piece(head) >= 128 || (coop_multi_peer && pos == 0))
@@ -474,6 +478,7 @@ impl PieceTracker {
                     if !self.chunks.is_piece_have(piece)
                         && self.chunks.is_piece_queued(piece)
                         && !self.inflight.contains_key(&piece)
+                        && !self.is_checking(piece)
                         && (req.peer_has_piece)(piece)
                         && allow_piece(piece)
                     {
@@ -589,6 +594,11 @@ impl PieceTracker {
         AcquireResult::Reserved(piece)
     }
 
+    #[cfg(test)]
+    pub(crate) fn reserve_piece_for_test(&mut self, piece: ValidPieceIndex, peer: PeerHandle) {
+        self.reserve_piece(piece, peer);
+    }
+
     /// Try to steal a piece from a slower peer.
     fn try_steal<I, P, S>(
         &mut self,
@@ -691,6 +701,11 @@ impl PieceTracker {
             })
             .collect();
         Some((full_elapsed, owners))
+    }
+
+    /// Returns true if `piece` is currently undergoing SHA-1 verification.
+    pub fn is_checking(&self, piece: ValidPieceIndex) -> bool {
+        self.checking.contains(&piece)
     }
 
     /// Removes `piece` from `checking`, returning `true` iff it was actively checking.
@@ -842,12 +857,12 @@ impl PieceTracker {
         self.inflight.len()
     }
 
-    /// Evicts completed pieces (ignoring any currently in-flight) and re-queues them.
+    /// Evicts completed pieces (ignoring any currently in-flight or checking) and re-queues them.
     pub fn evict_pieces(&mut self, pieces: &[ValidPieceIndex], file_infos: &FileInfos) -> u64 {
         let non_inflight: Vec<ValidPieceIndex> = pieces
             .iter()
             .copied()
-            .filter(|p| !self.inflight.contains_key(p))
+            .filter(|p| !self.inflight.contains_key(p) && !self.checking.contains(p))
             .collect();
         for piece in &non_inflight {
             self.no_coop_pieces.remove(piece);
@@ -2519,42 +2534,146 @@ mod tests {
     }
 
     #[test]
+    fn checking_piece_cannot_be_re_reserved_after_update_only_files() {
+        let num_pieces = 1u32;
+        let chunks = make_test_chunk_tracker(num_pieces);
+        let file_infos = make_test_file_infos(num_pieces);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let lengths = *chunks.get_lengths();
+        let p0 = lengths.validate_piece_index(0).unwrap();
+
+        let mut tracker = PieceTracker::new(chunks);
+        tracker.reserve_piece(p0, peer(1));
+        assert!(tracker.take_inflight_with_coop_owners(p0).is_some());
+        assert!(tracker.is_checking(p0));
+
+        // Deselect then re-select file 0 so update_only_files sees !prev_selected && selected and requeues p0.
+        tracker
+            .update_only_files(&file_infos, &HashSet::new())
+            .expect("deselect file 0");
+        tracker
+            .update_only_files(&file_infos, &HashSet::from([0]))
+            .expect("re-select file 0");
+        assert!(tracker.chunks().is_piece_queued(p0));
+
+        // Neither streaming nor non-streaming acquire may re-reserve or co-op join p0.
+        let streaming = tracker.acquire_streaming_chunks(
+            AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: None,
+                priority_pieces: vec![p0].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            },
+            64,
+            true,
+            None,
+            None,
+            false,
+            |_| true,
+            |_| false,
+        );
+        assert!(
+            streaming.is_none(),
+            "checking piece must not be re-reserved by acquire_streaming_chunks"
+        );
+
+        let non_streaming = tracker.acquire_piece_with_filter(
+            AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: None,
+                priority_pieces: vec![p0].into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            },
+            |_| true,
+        );
+        assert!(
+            matches!(non_streaming, AcquireResult::NoneAvailable),
+            "checking piece must not be re-reserved by acquire_piece_with_filter, got {non_streaming:?}"
+        );
+    }
+
+    #[test]
     fn test_coop_pass2_select_nth_matches_ordered_top_hedge() {
         let piece_len = 4 * 1024 * 1024u32;
-        let lengths = Lengths::new(piece_len as u64, piece_len).unwrap();
+        let num_pieces = 1u32;
+        let total_len = piece_len as u64;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.set(0, true);
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "4m.mkv".into(),
+            offset_in_torrent: 0,
+            len: total_len,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
         let p0 = lengths.validate_piece_index(0).unwrap();
         let total_chunks = lengths.chunks_per_piece(p0) as usize;
+        assert_eq!(total_chunks, 256);
+
         let base = Instant::now() - Duration::from_secs(10);
-        let start_idx = Some(10usize);
+        let start_idx = 10usize;
         let hedge_limit = 48usize;
 
-        let make_candidates = || -> Vec<(Instant, ChunkInfo)> {
-            lengths
-                .iter_chunk_infos(p0)
-                .map(|ci| {
-                    let age_ms = ((ci.chunk_index as u64 * 37) % 1000) * 5;
-                    (base + Duration::from_millis(age_ms), ci)
-                })
-                .collect()
-        };
+        // Seed shared_head_chunks with every chunk claimed by peer(1) and aged past hedge_after.
+        tracker.reserve_piece(p0, peer(1));
+        let mut expected_candidates = Vec::with_capacity(total_chunks);
+        let mut slots = vec![None; total_chunks];
+        for ci in lengths.iter_chunk_infos(p0) {
+            let age_ms = ((ci.chunk_index as u64 * 37) % 1000) * 5;
+            let sent_at = base + Duration::from_millis(age_ms);
+            slots[ci.chunk_index as usize] = Some((peer(1), sent_at));
+            expected_candidates.push((sent_at, ci));
+        }
+        tracker.shared_head_chunks.insert(p0, slots);
+
         let key_fn = |&(sent_at, ci): &(Instant, ChunkInfo)| {
-            let far = start_idx.is_some_and(|sc| {
-                ((ci.chunk_index as usize + total_chunks - sc) % total_chunks) >= 32
-            });
+            let far = ((ci.chunk_index as usize + total_chunks - start_idx) % total_chunks) >= 32;
             (far, sent_at)
         };
+        expected_candidates.sort_by_key(key_fn);
+        expected_candidates.truncate(hedge_limit);
+        let expected_ids: Vec<u32> = expected_candidates
+            .into_iter()
+            .map(|(_, ci)| ci.chunk_index)
+            .collect();
 
-        let mut full = make_candidates();
-        full.sort_by_key(key_fn);
-        full.truncate(hedge_limit);
-
-        let mut partial = make_candidates();
-        partial.select_nth_unstable_by_key(hedge_limit - 1, key_fn);
-        partial.truncate(hedge_limit);
-        partial.sort_by_key(key_fn);
-
-        let full_ids: Vec<u32> = full.into_iter().map(|(_, ci)| ci.chunk_index).collect();
-        let partial_ids: Vec<u32> = partial.into_iter().map(|(_, ci)| ci.chunk_index).collect();
-        assert_eq!(partial_ids, full_ids);
+        // Drive real acquire_streaming_chunks Pass 2 with fast peer(2) and head_start_chunk = (p0, 10).
+        let (got_piece, got_chunks, got_kind) = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: peer(2),
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| true,
+                },
+                96,
+                true,
+                None,
+                Some((p0, start_idx as u32)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .expect("Pass 2 must return hedged chunks");
+        assert_eq!(got_piece, p0);
+        assert!(matches!(got_kind, AcquireResult::CoopJoined(p) if p == p0));
+        let got_ids: Vec<u32> = got_chunks.into_iter().map(|ci| ci.chunk_index).collect();
+        assert_eq!(got_ids.len(), hedge_limit);
+        assert_eq!(got_ids, expected_ids);
     }
 }

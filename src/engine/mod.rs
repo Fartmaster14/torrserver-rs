@@ -2748,35 +2748,38 @@ impl TorrEngine {
         total_read_acc: &AtomicU64,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), bool> {
+        if *cancel_rx.borrow() {
+            return Err(false);
+        }
         let mut seg_read = 0u64;
         let mut last_sync = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
         while seg_read < span {
             let max_chunk = (span - seg_read).min(buf.len() as u64) as usize;
-            tokio::select! {
-                _ = cancel_rx.changed() => return Err(false),
-                res = stream.read(&mut buf[..max_chunk]) => {
-                    match res {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if *cancel_rx.borrow() {
-                                return Err(false);
-                            }
-                            seg_read += n as u64;
-                            let total = total_read_acc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                            if seg_read.saturating_sub(last_sync) >= 1024 * 1024 || seg_read >= span {
-                                last_sync = seg_read;
-                                let cached = self
-                                    .get_ram_cache_for_hash(ctx.key)
-                                    .map(|c| c.cached_bytes_in_file_ranges(ctx.rqbit_id, ctx.all_ranges))
-                                    .unwrap_or(total);
-                                ctx.preload_atomic
-                                    .fetch_max(cached.min(i64::MAX as u64) as i64, Ordering::AcqRel);
-                            }
-                        }
-                        Err(_) => return Err(true),
+            let read_res = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|v| *v) => return Err(false),
+                res = stream.read(&mut buf[..max_chunk]) => res,
+            };
+            match read_res {
+                Ok(0) => break,
+                Ok(n) => {
+                    if *cancel_rx.borrow() {
+                        return Err(false);
+                    }
+                    seg_read += n as u64;
+                    let total = total_read_acc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    if seg_read.saturating_sub(last_sync) >= 1024 * 1024 || seg_read >= span {
+                        last_sync = seg_read;
+                        let cached = self
+                            .get_ram_cache_for_hash(ctx.key)
+                            .map(|c| c.cached_bytes_in_file_ranges(ctx.rqbit_id, ctx.all_ranges))
+                            .unwrap_or(total);
+                        ctx.preload_atomic
+                            .fetch_max(cached.min(i64::MAX as u64) as i64, Ordering::AcqRel);
                     }
                 }
+                Err(_) => return Err(true),
             }
         }
         Ok(())
@@ -2836,7 +2839,7 @@ impl TorrEngine {
                 .torrent_disconnect_timeout
                 .max(5) as u64;
             let info_res = tokio::select! {
-                _ = cancel_rx.changed() => {
+                _ = cancel_rx.wait_for(|v| *v) => {
                     let mut entry = entry_arc.write();
                     if entry.preload_generation == my_gen {
                         entry.preload_cancel = None;
@@ -2939,7 +2942,7 @@ impl TorrEngine {
                 let tail_start = file_len - tail_bytes;
                 let tail_lookahead = lookahead_for(tail_bytes);
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    _ = cancel_rx.wait_for(|v| *v) => {
                         let mut entry = entry_arc.write();
                         if entry.preload_generation == my_gen {
                             entry.preload_cancel = None;
@@ -2966,7 +2969,7 @@ impl TorrEngine {
             let head_stream = if !read_failed && head_goal > 0 {
                 let head_lookahead = lookahead_for(head_goal);
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    _ = cancel_rx.wait_for(|v| *v) => {
                         drop(tail_stream);
                         let mut entry = entry_arc.write();
                         if entry.preload_generation == my_gen {
@@ -2991,7 +2994,7 @@ impl TorrEngine {
                 None
             };
 
-            if !read_failed {
+            if !read_failed && !*cancel_rx.borrow() {
                 let mut head_cancel = cancel_rx.clone();
                 let mut tail_cancel = cancel_rx.clone();
                 let head_fut = async {
@@ -7031,13 +7034,32 @@ mod tests {
         let sets = db.load_btsets().expect("sets");
         let sets_lock = Arc::new(RwLock::new(sets));
         let engine = TorrEngine::new_isolated_for_tests(cfg, db, sets_lock).expect("engine");
+        // Snapshot immediately before/after stat_text() so engine/DB init cannot cross the 2s TTL.
+        let before = cached_memory_mb();
         let text = engine.stat_text();
-        let expected_mem = format!("mem={}/{} MiB", first.0, first.1);
+        let after = cached_memory_mb();
+        let expected_before = format!("mem={}/{} MiB", before.0, before.1);
+        let expected_after = format!("mem={}/{} MiB", after.0, after.1);
+        let header = text.lines().next().unwrap_or("");
         assert!(
-            text.lines()
-                .next()
-                .is_some_and(|line| line.contains(&expected_mem)),
-            "stat_text header must contain '{expected_mem}', got: {text:?}"
+            header.contains(&expected_before) || header.contains(&expected_after),
+            "stat_text header must contain '{expected_before}' or '{expected_after}', got: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preload_watch_wait_for_resolves_after_cancel_before_clone() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let _ = tx.send(true);
+        let mut cloned_after_cancel = rx.clone();
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            cloned_after_cancel.wait_for(|v| *v),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(Ok(_))),
+            "wait_for(|v| *v) on a receiver cloned after send(true) must resolve immediately"
         );
     }
 

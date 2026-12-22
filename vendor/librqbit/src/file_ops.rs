@@ -376,7 +376,61 @@ impl<'a> FileOps<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use librqbit_core::torrent_metainfo::FileDetailsAttrs;
+    use crate::{ManagedTorrentShared, TorrentMetadata};
+    use clone_to_owned::CloneToOwned;
+    use librqbit_core::torrent_metainfo::{FileDetailsAttrs, torrent_from_bytes};
+    use parking_lot::Mutex;
+    use std::path::Path;
+
+    struct MemStorage {
+        files: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl TorrentStorage for MemStorage {
+        fn init(
+            &mut self,
+            _shared: &ManagedTorrentShared,
+            _metadata: &TorrentMetadata,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+            let files = self.files.lock();
+            let f = files.get(file_id).context("file_id out of bounds")?;
+            let start = offset as usize;
+            let end = start + buf.len();
+            buf.copy_from_slice(&f[start..end]);
+            Ok(())
+        }
+
+        fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+            let mut files = self.files.lock();
+            let f = files.get_mut(file_id).context("file_id out of bounds")?;
+            let start = offset as usize;
+            let end = start + buf.len();
+            f[start..end].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn remove_file(&self, _file_id: usize, _filename: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn remove_directory_if_empty(&self, _path: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn ensure_file_length(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+            Ok(Box::new(MemStorage {
+                files: Mutex::new(self.files.lock().clone()),
+            }))
+        }
+    }
 
     fn make_fi(offset_in_torrent: u64, len: u64, padding: bool) -> FileInfo {
         FileInfo {
@@ -393,32 +447,89 @@ mod tests {
 
     #[test]
     fn first_file_for_offset_handles_multifile_and_zero_length_files() {
-        let infos = vec![
-            make_fi(0, 0, true),    // 0: leading zero-length padding
-            make_fi(0, 100, false), // 1: [0, 100)
-            make_fi(100, 0, false), // 2: zero-length at boundary
-            make_fi(100, 0, true),  // 3: adjacent zero-length padding
-            make_fi(100, 50, false),// 4: [100, 150)
-            make_fi(150, 200, false), // 5: [150, 350)
-        ];
-        let lookup = |off: u64| {
-            let start = infos
-                .partition_point(|fi| fi.offset_in_torrent <= off)
-                .saturating_sub(1);
-            infos
-                .iter()
-                .enumerate()
-                .skip(start)
-                .find(|(_, fi)| off < fi.offset_in_torrent.saturating_add(fi.len))
-                .map(|(idx, fi)| (idx, off.saturating_sub(fi.offset_in_torrent)))
-        };
+        // Total payload: 350 bytes across 6 entries including leading & adjacent zero-length/padding files.
+        // piece_length = 128 -> pieces: [0..128), [128..256), [256..350).
+        let payload: Vec<u8> = (0..350u32).map(|i| (i * 31 + 7) as u8).collect();
+        let piece_len = 128usize;
+        let mut hashes = Vec::new();
+        for chunk in payload.chunks(piece_len) {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            hashes.extend_from_slice(&h.finish());
+        }
 
-        assert_eq!(lookup(0), Some((1, 0)));
-        assert_eq!(lookup(99), Some((1, 99)));
-        assert_eq!(lookup(100), Some((4, 0)));
-        assert_eq!(lookup(149), Some((4, 49)));
-        assert_eq!(lookup(150), Some((5, 0)));
-        assert_eq!(lookup(349), Some((5, 199)));
-        assert_eq!(lookup(350), None);
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(b"d4:infod5:filesl");
+        // 0: leading zero-length padding
+        torrent_bytes.extend_from_slice(b"d4:attr1:p6:lengthi0e4:pathl4:pad0ee");
+        // 1: normal file [0, 100)
+        torrent_bytes.extend_from_slice(b"d6:lengthi100e4:pathl2:f1ee");
+        // 2: zero-length normal file at boundary 100
+        torrent_bytes.extend_from_slice(b"d6:lengthi0e4:pathl2:z1ee");
+        // 3: adjacent zero-length padding at boundary 100
+        torrent_bytes.extend_from_slice(b"d4:attr1:p6:lengthi0e4:pathl4:pad1ee");
+        // 4: normal file [100, 150)
+        torrent_bytes.extend_from_slice(b"d6:lengthi50e4:pathl2:f2ee");
+        // 5: normal file [150, 350)
+        torrent_bytes.extend_from_slice(b"d6:lengthi200e4:pathl2:f3ee");
+        torrent_bytes.extend_from_slice(
+            format!("e4:name4:test12:piece lengthi{piece_len}e6:pieces{}:", hashes.len()).as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hashes);
+        torrent_bytes.extend_from_slice(b"ee");
+
+        let torrent_bytes = bytes::Bytes::from(torrent_bytes);
+        let parsed = torrent_from_bytes(&torrent_bytes)
+            .expect("parse multifile torrent")
+            .clone_to_owned(Some(&torrent_bytes));
+        let meta_owned = parsed.info.data.validate().expect("validate info");
+        let file_infos = vec![
+            make_fi(0, 0, true),
+            make_fi(0, 100, false),
+            make_fi(100, 0, false),
+            make_fi(100, 0, true),
+            make_fi(100, 50, false),
+            make_fi(150, 200, false),
+        ];
+        let storage = MemStorage {
+            files: Mutex::new(vec![
+                vec![],
+                vec![0u8; 100],
+                vec![],
+                vec![],
+                vec![0u8; 50],
+                vec![0u8; 200],
+            ]),
+        };
+        let ops = FileOps::new(&meta_owned, &storage, &file_infos);
+        let lengths = meta_owned.lengths();
+        let peer: PeerHandle = "127.0.0.1:6881".parse().unwrap();
+
+        // Write every piece via real FileOps::write_chunk, read back via read_chunk, verify via check_piece.
+        for piece_info in lengths.iter_piece_infos() {
+            let pid = piece_info.piece_index;
+            let p_off = lengths.piece_offset(pid) as usize;
+            let p_len = piece_info.len as usize;
+            let ci = lengths
+                .iter_chunk_infos(pid)
+                .next()
+                .expect("chunk info for piece");
+            assert_eq!(ci.offset, 0);
+            assert_eq!(ci.size, piece_info.len);
+            let data = &payload[p_off..p_off + p_len];
+            let piece = Piece::from_data(pid.get(), 0, data);
+            ops.write_chunk(peer, &piece, &ci)
+                .expect("write_chunk across boundaries");
+
+            let mut read_back = vec![0u8; p_len];
+            ops.read_chunk(peer, &ci, &mut read_back)
+                .expect("read_chunk across boundaries");
+            assert_eq!(read_back.as_slice(), data);
+            assert!(
+                ops.check_piece(pid).expect("check_piece"),
+                "SHA-1 mismatch on piece {}",
+                pid.get()
+            );
+        }
     }
 }

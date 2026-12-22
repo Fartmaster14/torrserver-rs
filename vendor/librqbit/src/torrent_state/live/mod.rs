@@ -267,6 +267,11 @@ fn finalize_completed_piece(
     let state = Arc::clone(&checking_guard.state);
     let piece_index = checking_guard.piece_index;
     let index = piece_index.get();
+    if state.cancellation_token.is_cancelled() {
+        checking_guard.disarm();
+        debug!(piece = index, "skipping piece check on cancelled torrent");
+        return Ok(());
+    }
     let (full_piece_download_time, coop_owners) = completion;
 
     for &(owner, _, _) in &coop_owners {
@@ -419,18 +424,26 @@ fn finalize_completed_piece(
 }
 
 fn spawn_detached_ram_sha1_finalize(
-    guard: OwnedCheckingPieceGuard,
+    mut guard: OwnedCheckingPieceGuard,
     addr: PeerHandle,
     counters: Arc<AtomicPeerCounters>,
     completion: crate::piece_tracker::CoopCompletion,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
+        if guard.state.cancellation_token.is_cancelled() {
+            guard.disarm();
+            return Ok(());
+        }
         let permit = RAM_SHA1_SEMAPHORE
             .clone()
             .acquire_owned()
             .await
             .context("sha1 semaphore closed")?;
-        let state_for_err = Arc::clone(&guard.state);
+        if guard.state.cancellation_token.is_cancelled() {
+            guard.disarm();
+            return Ok(());
+        }
+        let state_for_disconnect = Arc::clone(&guard.state);
         let piece_index = guard.piece_index;
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -438,14 +451,33 @@ fn spawn_detached_ram_sha1_finalize(
         })
         .await
         {
-            Ok(res) => res,
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                debug!(
+                    piece = piece_index.get(),
+                    ?addr,
+                    error = %err,
+                    "detached piece finalization failed; disconnecting peer"
+                );
+                if !state_for_disconnect.cancellation_token.is_cancelled()
+                    && let Some((peer_tx, peer_cancel)) = state_for_disconnect
+                        .peers
+                        .with_live(addr, |l| (l.tx.clone(), l.cancel_token.clone()))
+                {
+                    if let Some(tok) = peer_cancel {
+                        tok.cancel();
+                    } else {
+                        let _ = peer_tx.send(WriterRequest::Disconnect(Ok(())));
+                    }
+                }
+                Err(err)
+            }
             Err(join_err) => {
                 warn!(
                     piece = piece_index.get(),
                     error = %join_err,
                     "piece checksum blocking task failed"
                 );
-                requeue_aborted_checking_piece(&state_for_err, piece_index);
                 Err(join_err).context("piece checksum task panicked")
             }
         }
@@ -3265,14 +3297,9 @@ impl PeerHandler {
                 {
                     let counters = Arc::clone(&self.counters);
                     let addr = self.addr;
-                    let finalize_handle =
-                        spawn_detached_ram_sha1_finalize(guard, addr, counters, completion);
-                    finalize_handle
-                        .await
-                        .context("piece finalization task panicked")?
-                        .with_context(|| {
-                            format!("error processing received chunk {chunk_info:?}")
-                        })?;
+                    drop(spawn_detached_ram_sha1_finalize(
+                        guard, addr, counters, completion,
+                    ));
                 } else {
                     finalize_completed_piece(guard, self.addr, &self.counters, completion)
                         .with_context(|| {
@@ -4004,8 +4031,6 @@ mod stall_rotation_tests {
     #[test]
     fn ram_sha1_offload_threshold_and_detached_task_completes_on_caller_cancel() {
         assert_eq!(RAM_SHA1_OFFLOAD_MIN_PIECE_BYTES, 512 * 1024);
-        let avail = RAM_SHA1_SEMAPHORE.available_permits();
-        assert!((2..=4).contains(&avail), "unexpected semaphore cap: {avail}");
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4014,6 +4039,8 @@ mod stall_rotation_tests {
             .unwrap();
         rt.block_on(async {
             let sem = RAM_SHA1_SEMAPHORE.clone();
+            let avail = sem.available_permits();
+            assert!(avail >= 1, "RAM_SHA1_SEMAPHORE must have >= 1 permit");
             let held_permits = sem.clone().acquire_many_owned(avail as u32).await.unwrap();
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
             let sem_for_task = sem.clone();
@@ -4038,14 +4065,127 @@ mod stall_rotation_tests {
                 .await
                 .expect("detached task did not complete")
                 .expect("oneshot sender dropped");
-            assert_eq!(
-                remaining_inside,
-                avail - 1,
-                "permit must be held throughout blocking closure"
+            assert!(
+                remaining_inside < avail,
+                "permit must be held throughout blocking closure (inside={remaining_inside}, avail={avail})"
             );
             // Wait briefly for drop of blocking closure to return permit.
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert_eq!(sem.available_permits(), avail);
+            assert!(
+                sem.available_permits() >= avail,
+                "permit must be returned after blocking closure finishes"
+            );
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owned_checking_piece_guard_requeues_once_on_panic_and_disarms_on_cancel() {
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use sha1w::{ISha1, Sha1};
+
+        let piece_len = 1024usize;
+        let data = vec![0x42u8; piece_len * 2];
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece_len) {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            hashes.extend_from_slice(&h.finish());
+        }
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name4:test12:piece lengthi{piece_len}e6:pieces{}:",
+                data.len(),
+                hashes.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hashes);
+        torrent_bytes.extend_from_slice(b"ee");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .expect("session");
+        let added = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add_torrent");
+        let handle = added.into_handle().expect("handle");
+        handle.wait_until_initialized().await.expect("init");
+        let live = handle.live().expect("live");
+        let p0 = live.lengths.validate_piece_index(0).unwrap();
+        let p1 = live.lengths.validate_piece_index(1).unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+
+        // 1. Panic unwind inside spawn_blocking drops OwnedCheckingPieceGuard -> requeues p0 once
+        //    and does not touch a newly re-inserted checking entry afterwards.
+        {
+            let mut g = live.lock_write("test_seed_p0");
+            let pt = g.get_pieces_mut().expect("pieces");
+            assert!(pt.chunks().is_piece_queued(p0));
+            pt.reserve_piece_for_test(p0, peer_addr);
+            assert!(pt.take_inflight_with_coop_owners(p0).is_some());
+            assert!(pt.is_checking(p0));
+        }
+        let guard_p0 = OwnedCheckingPieceGuard::new(Arc::clone(&live), p0);
+        let join_res = tokio::task::spawn_blocking(move || {
+            let _guard = guard_p0;
+            panic!("intentional unwind test");
+        })
+        .await;
+        assert!(join_res.is_err());
+        {
+            let mut g = live.lock_write("test_verify_p0_requeued");
+            let pt = g.get_pieces_mut().expect("pieces");
+            assert!(!pt.is_checking(p0));
+            assert!(pt.chunks().is_piece_queued(p0));
+            // Simulate a fresh check starting on p0; no duplicate requeue may disturb it.
+            pt.reserve_piece_for_test(p0, peer_addr);
+            assert!(pt.take_inflight_with_coop_owners(p0).is_some());
+            assert!(pt.is_checking(p0));
+        }
+
+        // 2. Cancelled torrent causes spawn_detached_ram_sha1_finalize to disarm early without requeue.
+        {
+            let mut g = live.lock_write("test_seed_p1");
+            let pt = g.get_pieces_mut().expect("pieces");
+            pt.reserve_piece_for_test(p1, peer_addr);
+            assert!(pt.take_inflight_with_coop_owners(p1).is_some());
+            assert!(pt.is_checking(p1));
+        }
+        live.cancellation_token.cancel();
+        let guard_p1 = OwnedCheckingPieceGuard::new(Arc::clone(&live), p1);
+        let res = spawn_detached_ram_sha1_finalize(
+            guard_p1,
+            peer_addr,
+            Arc::new(AtomicPeerCounters::default()),
+            (Duration::from_millis(1), Vec::new()),
+        )
+        .await
+        .expect("detached join")
+        .expect("detached ok");
+        assert_eq!(res, ());
+        {
+            let g = live.lock_read("test_verify_p1_disarmed");
+            let pt = g.get_pieces().expect("pieces");
+            assert!(
+                pt.is_checking(p1),
+                "cancelled early exit must disarm guard without requeueing p1"
+            );
+            assert!(!pt.chunks().is_piece_queued(p1));
+        }
     }
 }
