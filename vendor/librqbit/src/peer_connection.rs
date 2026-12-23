@@ -356,6 +356,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let mut broadcast_closed = false;
             let mut pending_req: Option<WriterRequest> = None;
             let mut msg_counter: u32 = 0;
+            let mut next_keep_alive = tokio::time::Instant::now() + keep_alive_interval;
 
             loop {
                 let req = if let Some(pending) = pending_req.take() {
@@ -378,12 +379,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                                 },
                                 _ => continue
                             },
-                            r = timeout(keep_alive_interval, outgoing_chan.recv()) => match r {
-                                Ok(Some(msg)) => msg,
-                                Ok(None) => {
+                            r = outgoing_chan.recv() => match r {
+                                Some(msg) => msg,
+                                None => {
                                     return Err(Error::TorrentIsNotLive);
                                 }
-                                Err(_) => WriterRequest::Message(Message::KeepAlive),
+                            },
+                            _ = tokio::time::sleep_until(next_keep_alive) => {
+                                WriterRequest::Message(Message::KeepAlive)
                             }
                         };
                     }
@@ -503,6 +506,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     write.write_all(&write_buf[..len]).map_err(Error::Write),
                 )
                 .await?;
+                next_keep_alive = tokio::time::Instant::now() + keep_alive_interval;
 
                 if let Some(uploaded_add) = uploaded_add {
                     self.handler.on_uploaded_bytes(uploaded_add)
@@ -561,5 +565,161 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 r
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    struct StubHandler;
+
+    impl PeerConnectionHandler for StubHandler {
+        fn should_send_bitfield(&self) -> bool {
+            false
+        }
+        fn should_send_unchoke(&self) -> bool {
+            false
+        }
+        fn serialize_bitfield_message_to_buf(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+        fn on_handshake(
+            &self,
+            _handshake: Handshake,
+            _ckind: ConnectionKind,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn on_extended_handshake(
+            &self,
+            _extended_handshake: &ExtendedHandshake<ByteBuf>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn on_received_message(&self, _msg: Message<'_>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn should_transmit_have(&self, _id: ValidPieceIndex) -> bool {
+            false
+        }
+        fn on_uploaded_bytes(&self, _bytes: u32) {}
+        fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_have_broadcasts_do_not_starve_keep_alive() {
+        let info_hash = Id20::new([1u8; 20]);
+        let our_peer_id = Id20::new([2u8; 20]);
+        let remote_peer_id = Id20::new([3u8; 20]);
+        let (local, mut remote) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(local);
+        let (_out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (have_tx, have_rx) = tokio::sync::broadcast::channel(16);
+
+        let spawner = BlockingSpawner::new(1);
+        let connector = Arc::new(
+            StreamConnector::new(crate::stream_connect::StreamConnectorArgs {
+                enable_tcp: true,
+                socks_proxy_config: None,
+                utp_socket: None,
+                bind_device: None,
+                ipv4_only: false,
+            })
+            .await
+            .expect("connector"),
+        );
+        struct DuplexVectoredReader(tokio::io::ReadHalf<tokio::io::DuplexStream>);
+        impl tokio::io::AsyncRead for DuplexVectoredReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl crate::vectored_traits::AsyncReadVectored for DuplexVectoredReader {
+            fn poll_read_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                vec: &mut [std::io::IoSliceMut<'_>],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let Some(first) = vec.iter_mut().find(|s| !s.is_empty()) else {
+                    return std::task::Poll::Ready(Ok(0));
+                };
+                let mut rb = tokio::io::ReadBuf::new(first);
+                match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.0), cx, &mut rb) {
+                    std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(rb.filled().len())),
+                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }
+        }
+        let conn = PeerConnection::new(
+            "127.0.0.1:6881".parse().unwrap(),
+            info_hash,
+            our_peer_id,
+            StubHandler,
+            Some(PeerConnectionOptions {
+                keep_alive_interval: Some(Duration::from_millis(200)),
+                read_write_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            }),
+            spawner,
+            connector,
+        );
+        let incoming = CheckedIncomingConnection {
+            addr: "127.0.0.1:6881".parse().unwrap(),
+            kind: ConnectionKind::Tcp,
+            handshake: Handshake::new(info_hash, remote_peer_id),
+            read_buf: ReadBuf::new(),
+            reader: Box::new(DuplexVectoredReader(reader)),
+            writer: Box::new(writer),
+        };
+        let peer_task = tokio::spawn(async move {
+            let _ = conn.manage_peer_incoming(out_rx, incoming, have_rx).await;
+        });
+
+        let spam_task = tokio::spawn(async move {
+            let lengths = librqbit_core::lengths::Lengths::new(16384, 16384).unwrap();
+            let p0 = lengths.validate_piece_index(0).unwrap();
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            for _ in 0..8 {
+                interval.tick().await;
+                let _ = have_tx.send(p0);
+            }
+        });
+
+        let mut hs_buf = [0u8; 68];
+        tokio::time::timeout(Duration::from_secs(2), remote.read_exact(&mut hs_buf))
+            .await
+            .expect("handshake timeout")
+            .expect("handshake read");
+        // Skip the initial extended handshake frame before awaiting the 4-byte keep-alive.
+        let mut ext_len_buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), remote.read_exact(&mut ext_len_buf))
+            .await
+            .expect("ext handshake len timeout")
+            .expect("ext handshake len read");
+        let ext_len = u32::from_be_bytes(ext_len_buf) as usize;
+        assert!(ext_len > 0 && ext_len < 4096, "unexpected frame len {ext_len}");
+        let mut ext_payload = vec![0u8; ext_len];
+        tokio::time::timeout(Duration::from_secs(2), remote.read_exact(&mut ext_payload))
+            .await
+            .expect("ext handshake payload timeout")
+            .expect("ext handshake payload read");
+        let mut ka_buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_millis(500), remote.read_exact(&mut ka_buf))
+            .await
+            .expect("keep-alive must fire despite filtered HAVE traffic")
+            .expect("keep-alive read");
+        assert_eq!(ka_buf, [0, 0, 0, 0]);
+
+        spam_task.abort();
+        peer_task.abort();
     }
 }

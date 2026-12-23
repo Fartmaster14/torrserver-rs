@@ -98,6 +98,8 @@ pub struct PieceTracker {
     no_coop_pieces: HashSet<ValidPieceIndex>,
     /// Pieces undergoing SHA-1 verification.
     checking: HashSet<ValidPieceIndex>,
+    /// Pieces waiting for RAM buffers to be discarded before re-entering the queue.
+    retiring: HashSet<ValidPieceIndex>,
 }
 
 pub type CoopOwnerStat = (PeerHandle, Duration, usize);
@@ -121,6 +123,7 @@ impl PieceTracker {
             shared_head_chunks: HashMap::new(),
             no_coop_pieces: HashSet::new(),
             checking: HashSet::new(),
+            retiring: HashSet::new(),
         }
     }
 
@@ -134,8 +137,8 @@ impl PieceTracker {
     /// This is used when pausing a torrent - any pieces that were being downloaded
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
-        // Requeue all in-flight and checking pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys().chain(self.checking) {
+        // Requeue all in-flight, checking, and retiring pieces so they'll be re-downloaded on resume
+        for piece in self.inflight.into_keys().chain(self.checking).chain(self.retiring) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -187,6 +190,7 @@ impl PieceTracker {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
                 && !self.is_checking(piece)
+                && !self.is_retiring(piece)
                 && (req.peer_has_piece)(piece)
                 && allow_piece(piece)
             {
@@ -199,7 +203,10 @@ impl PieceTracker {
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
             .find(|&piece| {
-                !self.is_checking(piece) && (req.peer_has_piece)(piece) && allow_piece(piece)
+                !self.is_checking(piece)
+                    && !self.is_retiring(piece)
+                    && (req.peer_has_piece)(piece)
+                    && allow_piece(piece)
             });
 
         if let Some(piece) = found {
@@ -271,6 +278,7 @@ impl PieceTracker {
             .filter(|&(pos, head)| {
                 !self.chunks.is_piece_have(head)
                     && !self.is_checking(head)
+                    && !self.is_retiring(head)
                     && (self.inflight.contains_key(&head) || self.chunks.is_piece_queued(head))
                     && !self.no_coop_pieces.contains(&head)
                     && (lengths.chunks_per_piece(head) >= 128 || (coop_multi_peer && pos == 0))
@@ -532,6 +540,7 @@ impl PieceTracker {
                         && self.chunks.is_piece_queued(piece)
                         && !self.inflight.contains_key(&piece)
                         && !self.is_checking(piece)
+                        && !self.is_retiring(piece)
                         && (req.peer_has_piece)(piece)
                         && allow_piece(piece)
                     {
@@ -761,15 +770,27 @@ impl PieceTracker {
         self.checking.contains(&piece)
     }
 
+    /// Returns true if `piece` is waiting for its RAM buffer to be discarded before re-queueing.
+    pub fn is_retiring(&self, piece: ValidPieceIndex) -> bool {
+        self.retiring.contains(&piece)
+    }
+
+    /// Completes retirement of `piece`, clearing its chunk bits and re-queueing it if not `have`.
+    pub fn finish_retiring_piece(&mut self, piece: ValidPieceIndex) {
+        if self.retiring.remove(&piece) {
+            self.chunks.mark_piece_broken_if_not_have(piece);
+        }
+    }
+
     /// Removes `piece` from `checking`, returning `true` iff it was actively checking.
     pub fn take_checking(&mut self, piece: ValidPieceIndex) -> bool {
         self.checking.remove(&piece)
     }
 
-    /// Requeues `piece` back to `ChunkTracker` iff it is still in `checking`.
+    /// Moves `piece` from `checking` into `retiring` iff it is still in `checking`.
     pub fn requeue_checking_piece(&mut self, piece: ValidPieceIndex) -> bool {
         if self.checking.remove(&piece) {
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.retiring.insert(piece);
             true
         } else {
             false
@@ -780,26 +801,27 @@ impl PieceTracker {
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
         self.inflight.remove(&piece);
         self.checking.remove(&piece);
+        self.retiring.remove(&piece);
         self.shared_head_chunks.remove(&piece);
         self.no_coop_pieces.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
-    /// Mark piece as failed after hash verification failure - requeues the piece.
+    /// Mark piece as failed after hash verification failure - moves piece into `retiring`.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex, was_coop: bool) {
         self.checking.remove(&piece);
         let had_shared = self.shared_head_chunks.remove(&piece).is_some();
         if was_coop || had_shared {
             self.no_coop_pieces.insert(piece);
         }
-        self.chunks.mark_piece_broken_if_not_have(piece);
+        self.retiring.insert(piece);
     }
 
-    /// Release all pieces owned by a peer (on peer death).
+    /// Release all pieces owned by a peer (on peer death), moving them into `retiring`.
     ///
     /// For co-operatively downloaded urgent head pieces, only clears this peer's
     /// uncompleted chunk claims so healthy peers continue finishing the piece.
-    pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
+    pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
         for slots in self.shared_head_chunks.values_mut() {
             for slot in slots.iter_mut() {
                 if matches!(slot, Some((owner, _)) if *owner == peer) {
@@ -825,13 +847,12 @@ impl PieceTracker {
             }
         }
 
-        let count = pieces_to_release.len();
-        for piece in pieces_to_release {
+        for &piece in &pieces_to_release {
             self.inflight.remove(&piece);
             self.shared_head_chunks.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.retiring.insert(piece);
         }
-        count
+        pieces_to_release
     }
 
     /// Returns true if any incomplete in-flight piece fails `keep(piece, elapsed)`.
@@ -874,7 +895,7 @@ impl PieceTracker {
                 }
             }
             self.no_coop_pieces.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.retiring.insert(piece);
             pruned.push((piece, owners));
         }
         pruned
@@ -915,7 +936,11 @@ impl PieceTracker {
         let non_inflight: Vec<ValidPieceIndex> = pieces
             .iter()
             .copied()
-            .filter(|p| !self.inflight.contains_key(p) && !self.checking.contains(p))
+            .filter(|p| {
+                !self.inflight.contains_key(p)
+                    && !self.checking.contains(p)
+                    && !self.retiring.contains(p)
+            })
             .collect();
         for piece in &non_inflight {
             self.no_coop_pieces.remove(piece);
@@ -1160,13 +1185,28 @@ mod tests {
         // Fail the piece (take_inflight + hash check fails + mark_piece_hash_failed)
         let duration = tracker.take_inflight(piece);
         assert!(duration.is_some());
-        // Simulate failed hash check
+        // Simulate failed hash check: piece enters `retiring` until RAM buffer is discarded.
         tracker.mark_piece_hash_failed(piece, false);
 
         // Should no longer be in-flight
         assert!(!tracker.is_inflight(piece));
         // Should not be in have
         assert!(!tracker.chunks().is_piece_have(piece));
+        assert!(tracker.is_retiring(piece));
+        // Must not be re-reservable while retiring.
+        let blocked = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p == piece,
+            can_steal: |_| true,
+        });
+        assert!(matches!(blocked, AcquireResult::NoneAvailable));
+
+        tracker.finish_retiring_piece(piece);
+        assert!(!tracker.is_retiring(piece));
         // Should be back in queue - verify by trying to reserve it again
         let result2 = tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
@@ -1243,7 +1283,14 @@ mod tests {
 
         // Peer A dies
         let released = tracker.release_pieces_owned_by(peer_a);
-        assert_eq!(released, 2);
+        assert_eq!(released.len(), 2);
+        assert!(tracker.is_retiring(piece_a1));
+        assert!(tracker.is_retiring(piece_a2));
+        for p in released {
+            tracker.finish_retiring_piece(p);
+        }
+        assert!(!tracker.is_retiring(piece_a1));
+        assert!(!tracker.is_retiring(piece_a2));
         assert_eq!(tracker.inflight_count(), 1); // Only peer B's piece remains
 
         // Verify peer B's piece is still in-flight
@@ -1795,6 +1842,8 @@ mod tests {
         // Fail with was_coop=true even when shared_head_chunks was already emptied.
         tracker.mark_piece_hash_failed(p0, true);
         assert!(tracker.no_coop_pieces.contains(&p0));
+        assert!(tracker.is_retiring(p0));
+        tracker.finish_retiring_piece(p0);
 
         // Peer 1 reserves p0; peer 2 tries to co-op join p0 -> must not join p0.
         let (res_p, _, _) = tracker
@@ -1903,12 +1952,16 @@ mod tests {
         assert!(matches!(res2, AcquireResult::CoopJoined(_)));
 
         // Primary owner (peer 1) dies while peer 2 still has slots -> p0 stays inflight owned by peer 2.
-        assert_eq!(tracker.release_pieces_owned_by(peer(1)), 0);
+        assert!(tracker.release_pieces_owned_by(peer(1)).is_empty());
         assert!(tracker.is_inflight(p0));
 
         // Second owner (peer 2) dies -> last co-op owner gone, so p0 must be released (not orphaned!).
-        assert_eq!(tracker.release_pieces_owned_by(peer(2)), 1);
+        let released = tracker.release_pieces_owned_by(peer(2));
+        assert_eq!(released, vec![p0]);
         assert!(!tracker.is_inflight(p0));
+        assert!(tracker.is_retiring(p0));
+        tracker.finish_retiring_piece(p0);
+        assert!(!tracker.is_retiring(p0));
 
         let (acq3, _, res3) = tracker
             .acquire_streaming_chunks(
@@ -2419,12 +2472,17 @@ mod tests {
         assert!(tracker2.take_checking(p0));
         assert!(!tracker2.take_checking(p0));
 
-        // (c) requeue_checking_piece removes from `checking`, restores piece to queue, and is idempotent.
+        // (c) requeue_checking_piece moves from `checking` into `retiring`, is idempotent,
+        // and finish_retiring_piece restores the piece to the queue.
         tracker2.reserve_piece(p1, peer(2));
         assert!(tracker2.take_inflight_with_coop_owners(p1).is_some());
         assert!(tracker2.requeue_checking_piece(p1));
-        assert!(tracker2.chunks().is_piece_queued(p1));
+        assert!(tracker2.is_retiring(p1));
+        assert!(!tracker2.chunks().is_piece_queued(p1));
         assert!(!tracker2.requeue_checking_piece(p1));
+        tracker2.finish_retiring_piece(p1);
+        assert!(!tracker2.is_retiring(p1));
+        assert!(tracker2.chunks().is_piece_queued(p1));
     }
 
     #[test]
@@ -3037,6 +3095,8 @@ mod tests {
         for (i, slot) in slots.iter_mut().enumerate() {
             let age = if i < 4 {
                 Duration::from_millis(70)
+            } else if i < 8 {
+                Duration::from_millis(10)
             } else {
                 Duration::from_millis(500)
             };
@@ -3069,7 +3129,37 @@ mod tests {
         let ids: Vec<u32> = got_chunks.iter().map(|c| c.chunk_index).collect();
         assert_eq!(ids.len(), 48);
         assert_eq!(&ids[..4], &[0, 1, 2, 3]);
+        assert!(ids[4..].iter().all(|&id| id >= 8));
         let unique: HashSet<u32> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 48, "must not duplicate chunks across micro-hedge and Pass 2");
+        assert_eq!(
+            unique.len(),
+            48,
+            "must not duplicate chunks across micro-hedge and Pass 2"
+        );
+    }
+
+    #[test]
+    fn duplicate_mark_chunk_downloaded_does_not_bump_last_chunk_at() {
+        let (mut tracker, lengths, _file_infos, _file_priorities) = make_test_tracker_256(1);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let buf = vec![0u8; librqbit_core::constants::CHUNK_SIZE as usize];
+        tracker.reserve_piece(p0, peer(1));
+
+        assert!(matches!(
+            tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &buf)),
+            Some(ChunkMarkingResult::NotCompleted)
+        ));
+        let old_ts = Instant::now() - Duration::from_secs(5);
+        tracker.inflight.get_mut(&p0).unwrap().last_chunk_at = old_ts;
+
+        assert!(matches!(
+            tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &buf)),
+            Some(ChunkMarkingResult::PreviouslyCompleted)
+        ));
+        assert_eq!(
+            tracker.inflight.get(&p0).unwrap().last_chunk_at,
+            old_ts,
+            "duplicate chunk must not bump last_chunk_at"
+        );
     }
 }

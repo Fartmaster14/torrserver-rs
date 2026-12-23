@@ -402,7 +402,11 @@ impl ChunkTracker {
         )?;
         let chunk_range = self.lengths.chunk_range(chunk_info.piece_index);
         let chunk_range = self.chunk_status.get_mut(chunk_range).unwrap();
-        if chunk_range.all() {
+        if chunk_range.all()
+            || chunk_range
+                .get(chunk_info.chunk_index as usize)
+                .is_some_and(|b| *b)
+        {
             return Some(ChunkMarkingResult::PreviouslyCompleted);
         }
         chunk_range.set(chunk_info.chunk_index as usize, true);
@@ -913,5 +917,43 @@ mod tests {
         // `have` reports all chunks even when chunk_status bits were never set.
         ct.mark_piece_downloaded(p1);
         assert_eq!(ct.downloaded_chunks_count(p1), 3);
+    }
+
+    #[test]
+    fn duplicate_mark_chunk_downloaded_returns_previously_completed() {
+        use super::{ChunkMarkingResult, Piece};
+        let piece_len = CHUNK_SIZE * 2;
+        let total_len = piece_len as u64;
+        let l = Lengths::new(total_len, piece_len).unwrap();
+        let files = vec![FileInfo {
+            relative_filename: "0".into(),
+            offset_in_torrent: 0,
+            piece_range: 0..1,
+            len: total_len,
+            attrs: Default::default(),
+        }];
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.get_mut(0..1).unwrap().fill(true);
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        let buf = [0u8; CHUNK_SIZE as usize];
+
+        assert!(matches!(
+            ct.mark_chunk_downloaded(&Piece::from_data(0, 0, &buf)),
+            Some(ChunkMarkingResult::NotCompleted)
+        ));
+        assert!(matches!(
+            ct.mark_chunk_downloaded(&Piece::from_data(0, 0, &buf)),
+            Some(ChunkMarkingResult::PreviouslyCompleted)
+        ));
+        assert!(matches!(
+            ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE, &buf)),
+            Some(ChunkMarkingResult::Completed)
+        ));
+        assert!(matches!(
+            ct.mark_chunk_downloaded(&Piece::from_data(0, CHUNK_SIZE, &buf)),
+            Some(ChunkMarkingResult::PreviouslyCompleted)
+        ));
     }
 }

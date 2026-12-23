@@ -137,9 +137,7 @@ fn requeue_aborted_checking_piece(state: &TorrentStateLive, piece_index: ValidPi
             .is_some_and(|pt| pt.requeue_checking_piece(piece_index))
     };
     if requeued {
-        let _piece_guard = state.per_piece_locks[piece_index.get_usize()].write();
-        state.files.discard_abandoned_piece(piece_index);
-        drop(_piece_guard);
+        state.discard_and_finish_retiring(&[piece_index]);
         state.new_pieces_notify.notify_waiters();
     }
 }
@@ -188,11 +186,15 @@ fn write_chunk_and_mark(
 
     {
         let g = state.lock_read("check_steal");
-        if !g.get_pieces()?.can_accept_chunk(chunk_info.piece_index, addr) {
+        let pieces = g.get_pieces()?;
+        if !pieces.can_accept_chunk(chunk_info.piece_index, addr) {
             debug!(
                 "in-flight piece {} not accepted for {}",
                 chunk_info.piece_index, addr
             );
+            return Ok(None);
+        }
+        if pieces.chunks().is_chunk_downloaded(chunk_info) {
             return Ok(None);
         }
     }
@@ -213,7 +215,15 @@ fn write_chunk_and_mark(
 
     let (completion, notify_dirty) = {
         let mut g = state.lock_write("mark_chunk_downloaded");
-        let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
+        let pt = g.get_pieces_mut()?;
+        if !pt.can_accept_chunk(chunk_info.piece_index, addr) {
+            debug!(
+                "in-flight piece {} no longer accepted for {} before mark",
+                chunk_info.piece_index, addr
+            );
+            return Ok(None);
+        }
+        let chunk_marking_result = pt.mark_chunk_downloaded(piece);
         trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
         match chunk_marking_result {
@@ -222,8 +232,7 @@ fn write_chunk_and_mark(
                 trace!("piece={} done, will write and checksum", piece.index);
                 // Remove from inflight and record in `checking` to prevent steals/stranding during hash check.
                 (
-                    g.get_pieces_mut()?
-                        .take_inflight_with_coop_owners(chunk_info.piece_index),
+                    pt.take_inflight_with_coop_owners(chunk_info.piece_index),
                     true,
                 )
             }
@@ -413,9 +422,7 @@ fn finalize_completed_piece(
                     "checksum for piece={} did not validate. disconnecting peer.", index
                 );
             }
-            let _piece_guard = state.per_piece_locks[piece_index.get_usize()].write();
-            state.files.discard_abandoned_piece(piece_index);
-            drop(_piece_guard);
+            state.discard_and_finish_retiring(&[piece_index]);
             state.new_pieces_notify.notify_waiters();
             anyhow::bail!("i am probably a bogus peer. dying.")
         }
@@ -1536,6 +1543,31 @@ impl TorrentStateLive {
         false
     }
 
+    fn discard_and_finish_retiring(&self, pieces: &[ValidPieceIndex]) {
+        if pieces.is_empty() {
+            return;
+        }
+        for &piece in pieces {
+            let _piece_guard = self.per_piece_locks[piece.get_usize()].write();
+            self.files.discard_abandoned_piece(piece);
+            drop(_piece_guard);
+        }
+        let mut g = self.lock_write("finish_retiring_pieces");
+        match g.get_pieces_mut() {
+            Ok(pt) => {
+                for &piece in pieces {
+                    pt.finish_retiring_piece(piece);
+                }
+            }
+            Err(Error::ChunkTrackerEmpty) => {
+                // Torrent paused between discard and finish; `into_chunks()` already requeues `retiring`.
+            }
+            Err(e) => {
+                debug!("finish_retiring_pieces skipped: {e:#}");
+            }
+        }
+    }
+
     fn prune_abandoned_inflight_pieces(&self) {
         let seek_epoch = self.stream_seek_epoch.load(Ordering::Acquire);
         let now_ms = peer::stats::atomic::monotonic_now_ms();
@@ -1561,10 +1593,9 @@ impl TorrentStateLive {
                 .map(|pieces| pieces.prune_abandoned_inflight(keep_inflight))
                 .unwrap_or_default()
         };
+        let pruned_pieces: Vec<ValidPieceIndex> = pruned.iter().map(|(p, _)| *p).collect();
+        self.discard_and_finish_retiring(&pruned_pieces);
         for (piece, owners) in pruned {
-            let _piece_guard = self.per_piece_locks[piece.get_usize()].write();
-            self.files.discard_abandoned_piece(piece);
-            drop(_piece_guard);
             for owner in owners {
                 let _ = self.peers.with_live_mut(
                     owner,
@@ -2312,24 +2343,33 @@ impl PeerHandler {
             }
         };
         let prev = pe.value_mut().take_state(peers);
+        let mut released: Vec<ValidPieceIndex> = Vec::new();
+        let mut had_inflight = false;
+        let mut captured_err: Option<crate::Error> = None;
 
         match prev {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
 
-                // Release all pieces owned by this peer (fixes the bug where pieces
-                // could be in both queue_pieces AND inflight_pieces after peer death)
-                let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
-                if released > 0 {
-                    trace!(
-                        "peer dead, released {} in-flight pieces back to queue",
-                        released
-                    );
+                // Release all pieces owned by this peer (moving them into `retiring` until
+                // RAM buffers are discarded outside `pe` and `_locked`).
+                match g.get_pieces_mut() {
+                    Ok(pt) => {
+                        released = pt.release_pieces_owned_by(self.addr);
+                        if !released.is_empty() {
+                            trace!(
+                                "peer dead, released {} in-flight pieces to retiring",
+                                released.len()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        captured_err = Some(e);
+                    }
                 }
 
                 // Also handle any active chunk-level inflight requests.
-                let mut had_inflight = false;
                 for req in live.inflight_requests() {
                     had_inflight = true;
                     trace!(
@@ -2337,10 +2377,6 @@ impl PeerHandler {
                         req.piece_index.get(),
                         req.chunk_index
                     );
-                }
-
-                if released > 0 || had_inflight {
-                    self.state.new_pieces_notify.notify_waiters();
                 }
             }
             PeerState::NotNeeded => {
@@ -2362,38 +2398,44 @@ impl PeerHandler {
             }
         };
 
-        let _error = match error {
-            Some(e) => e,
-            None => {
-                trace!("peer died without errors, not re-queueing");
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
-                return Ok(());
-            }
-        };
+        let mut backoff: Option<Duration> = None;
+        let mut drop_peer_exhausted = false;
 
-        self.counters.errors.fetch_add(1, Ordering::Relaxed);
-
-        if self.state.is_finished_and_no_active_streams() {
-            debug!("torrent finished, not re-queueing");
+        if error.is_none() {
+            trace!("peer died without errors, not re-queueing");
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
-            return Ok(());
+        } else {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+            if self.state.is_finished_and_no_active_streams() {
+                debug!("torrent finished, not re-queueing");
+                pe.value_mut().set_state(PeerState::NotNeeded, peers);
+            } else {
+                pe.value_mut().set_state(PeerState::Dead, peers);
+                if self.incoming {
+                    // do not retry incoming peers
+                    debug!(
+                        peer = handle.to_string(),
+                        "incoming peer died, not re-queueing"
+                    );
+                } else {
+                    backoff = pe.value_mut().stats.backoff.next();
+                    drop_peer_exhausted = backoff.is_none();
+                }
+            }
         }
 
-        pe.value_mut().set_state(PeerState::Dead, peers);
-
-        if self.incoming {
-            // do not retry incoming peers
-            debug!(
-                peer = handle.to_string(),
-                "incoming peer died, not re-queueing"
-            );
-            return Ok(());
-        }
-
-        let backoff = pe.value_mut().stats.backoff.next();
-
-        // Prevent deadlocks.
+        // Prevent deadlocks: drop DashMap shard guard before discarding RAM buffers / locking `_locked`.
         drop(pe);
+
+        if !released.is_empty() {
+            self.state.discard_and_finish_retiring(&released);
+        }
+        if !released.is_empty() || had_inflight {
+            self.state.new_pieces_notify.notify_waiters();
+        }
+        if let Some(err) = captured_err {
+            return Err(err);
+        }
 
         if let Some(dur) = backoff {
             if cfg!(feature = "_disable_reconnect_test") {
@@ -2446,7 +2488,7 @@ impl PeerHandler {
                     Ok::<_, Error>(())
                 },
             );
-        } else {
+        } else if drop_peer_exhausted {
             debug!("dropping peer, backoff exhausted");
             self.state.peers.drop_peer(handle);
         };
@@ -2876,12 +2918,20 @@ impl PeerHandler {
         stall: &mut StallRotationState,
         adaptive: &mut AdaptiveWindowState,
     ) -> bool {
+        let mut seek_epoch = self.state.stream_seek_epoch.load(Ordering::Acquire);
         loop {
             let Some(notify) = self.request_slots_changed() else {
                 return true;
             };
             let mut notified = std::pin::pin!(notify.notified());
+            let mut seek_notified = std::pin::pin!(self.state.new_pieces_notify.notified());
             notified.as_mut().enable();
+            seek_notified.as_mut().enable();
+            let cur_seek_epoch = self.state.stream_seek_epoch.load(Ordering::Acquire);
+            if cur_seek_epoch != seek_epoch {
+                seek_epoch = cur_seek_epoch;
+                self.state.prune_abandoned_inflight_pieces();
+            }
             if !self.state.files.wants_pieces() {
                 *choked_since = None;
                 stall.reset(self.counters.last_useful_at_ms.load(Ordering::Acquire));
@@ -2908,18 +2958,29 @@ impl PeerHandler {
                     debug!(peer = ?self.addr, "rotating persistently choked peer while queued peers wait");
                     return false;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = &mut seek_notified => {
+                        seek_epoch = self.state.stream_seek_epoch.load(Ordering::Acquire);
+                        self.state.prune_abandoned_inflight_pieces();
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             } else {
                 *choked_since = None;
                 if self.should_rotate_stalled(stall) {
                     debug!(peer = ?self.addr, "rotating stalled peer while queued peers wait");
                     return false;
                 }
-                if tokio::time::timeout(Duration::from_secs(1), notified)
-                    .await
-                    .is_err()
-                {
-                    self.apply_adapted_request_window(adaptive);
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = &mut seek_notified => {
+                        seek_epoch = self.state.stream_seek_epoch.load(Ordering::Acquire);
+                        self.state.prune_abandoned_inflight_pieces();
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        self.apply_adapted_request_window(adaptive);
+                    }
                 }
             }
         }
@@ -3161,6 +3222,8 @@ impl PeerHandler {
             let max_batch = self.available_request_slots().max(1);
             let mut new_piece_notify = std::pin::pin!(self.state.new_pieces_notify.notified());
             new_piece_notify.as_mut().enable();
+            let mut bitfield_notify = std::pin::pin!(self.on_bitfield_notify.notified());
+            bitfield_notify.as_mut().enable();
             let chunks = match self.acquire_next_piece_chunks(&adaptive, max_batch)? {
                 AcquireChunks::Chunks(chunks) => chunks,
                 AcquireChunks::Idle { has_priority_piece } => {
@@ -3170,14 +3233,17 @@ impl PeerHandler {
                     } else {
                         IDLE_POLL_FAR_MS
                     };
-                    match aframe!(tokio::time::timeout(
-                        Duration::from_millis(poll_ms),
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
+                    tokio::select! {
+                        res = aframe!(tokio::time::timeout(
+                            Duration::from_millis(poll_ms),
+                            &mut new_piece_notify
+                        )) => match res {
+                            Ok(()) => debug!("woken up, new pieces might be available"),
+                            Err(_) => debug!("woken up by sleep timer"),
+                        },
+                        _ = &mut bitfield_notify => {
+                            debug!("woken up by peer HAVE/bitfield update");
+                        }
                     }
                     if self.should_rotate_stalled(&mut stall) {
                         debug!(peer = ?self.addr, "rotating idle stalled peer while queued peers wait");
@@ -4413,5 +4479,378 @@ mod stall_rotation_tests {
                 has_priority_piece: true
             }
         ));
+    }
+
+    #[derive(Clone)]
+    struct SpyStorageFactory {
+        discards: Arc<std::sync::Mutex<Vec<u32>>>,
+        active_piece: Arc<std::sync::atomic::AtomicU32>,
+        evict_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::storage::StorageFactory for SpyStorageFactory {
+        type Storage = SpyStorage;
+        fn create(
+            &self,
+            _shared: &ManagedTorrentShared,
+            _metadata: &TorrentMetadata,
+        ) -> anyhow::Result<Self::Storage> {
+            Ok(SpyStorage {
+                discards: Arc::clone(&self.discards),
+                active_piece: Arc::clone(&self.active_piece),
+                evict_calls: Arc::clone(&self.evict_calls),
+            })
+        }
+        fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+            crate::storage::StorageFactoryExt::boxed(self.clone())
+        }
+    }
+
+    struct SpyStorage {
+        discards: Arc<std::sync::Mutex<Vec<u32>>>,
+        active_piece: Arc<std::sync::atomic::AtomicU32>,
+        evict_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::storage::TorrentStorage for SpyStorage {
+        fn init(
+            &mut self,
+            _shared: &ManagedTorrentShared,
+            _metadata: &TorrentMetadata,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn pread_exact(&self, _file_id: usize, _offset: u64, _buf: &mut [u8]) -> anyhow::Result<()> {
+            // Return error so initial checksum validation starts with `have = 0`.
+            anyhow::bail!("empty spy storage")
+        }
+        fn pwrite_all(&self, _file_id: usize, _offset: u64, _buf: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _file_id: usize, _filename: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn remove_directory_if_empty(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn ensure_file_length(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn take(&self) -> anyhow::Result<Box<dyn crate::storage::TorrentStorage>> {
+            Ok(Box::new(SpyStorage {
+                discards: Arc::clone(&self.discards),
+                active_piece: Arc::clone(&self.active_piece),
+                evict_calls: Arc::clone(&self.evict_calls),
+            }))
+        }
+        fn supports_piece_eviction(&self) -> bool {
+            true
+        }
+        fn is_piece_active_window(&self, piece_index: ValidPieceIndex) -> bool {
+            let active = self.active_piece.load(Ordering::Acquire);
+            active == u32::MAX || piece_index.get() == active
+        }
+        fn discard_abandoned_piece(&self, piece_index: ValidPieceIndex) {
+            self.evict_calls.fetch_add(1, Ordering::Relaxed);
+            self.discards.lock().unwrap().push(piece_index.get());
+        }
+    }
+
+    async fn make_test_live_with_spy() -> (
+        tempfile::TempDir,
+        Arc<crate::Session>,
+        Arc<TorrentStateLive>,
+        SpyStorageFactory,
+        ValidPieceIndex,
+        ValidPieceIndex,
+    ) {
+        use crate::storage::StorageFactoryExt;
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use sha1w::{ISha1, Sha1};
+
+        let piece_len = 16384usize;
+        let data = vec![0x42u8; piece_len * 2];
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece_len) {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            hashes.extend_from_slice(&h.finish());
+        }
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name4:test12:piece lengthi{piece_len}e6:pieces{}:",
+                data.len(),
+                hashes.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hashes);
+        torrent_bytes.extend_from_slice(b"ee");
+
+        let spy = SpyStorageFactory {
+            discards: Arc::new(std::sync::Mutex::new(Vec::new())),
+            active_piece: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            evict_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            default_storage_factory: Some(spy.clone().boxed()),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .expect("session");
+        let added = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add_torrent");
+        let handle = added.into_handle().expect("handle");
+        handle.wait_until_initialized().await.expect("init");
+        let live = handle.live().expect("live");
+        let p0 = live.lengths.validate_piece_index(0).unwrap();
+        let p1 = live.lengths.validate_piece_index(1).unwrap();
+        (dir, session, live, spy, p0, p1)
+    }
+
+    #[tokio::test]
+    async fn post_prune_write_chunk_and_mark_leaves_no_bit() {
+        let (_tmp, _session, live, _spy, p0, _p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6890".parse().unwrap();
+        {
+            let mut g = live.lock_write("seed_p0");
+            g.get_pieces_mut().unwrap().reserve_piece_for_test(p0, peer_addr);
+        }
+        // Prune p0 out of inflight and finish retiring.
+        let pruned = {
+            let mut g = live.lock_write("prune_p0");
+            g.get_pieces_mut()
+                .unwrap()
+                .prune_abandoned_inflight(|_, _| false)
+        };
+        assert_eq!(pruned.len(), 1);
+        live.discard_and_finish_retiring(&[p0]);
+
+        let data = vec![0x42u8; 16384];
+        let piece = Piece::from_data(p0.get(), 0, &data);
+        let chunk_info = ChunkInfo {
+            piece_index: p0,
+            chunk_index: 0,
+            absolute_index: 0,
+            offset: 0,
+            size: 16384,
+        };
+        let counters = AtomicPeerCounters::default();
+        let res = write_chunk_and_mark(&live, peer_addr, &counters, &piece, &chunk_info)
+            .expect("write_chunk_and_mark ok");
+        assert!(res.is_none());
+        let g = live.lock_read("check_no_bit");
+        assert!(
+            !g.get_pieces().unwrap().chunks().is_chunk_downloaded(&chunk_info),
+            "post-prune chunk must not set chunk bit"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_owner_disconnect_discards_abandoned_piece_and_requeues() {
+        let (_tmp, _session, live, spy, p0, _p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6891".parse().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        live.peers.states.insert(
+            peer_addr,
+            Peer::new_live_for_incoming_connection(
+                peer_addr,
+                Id20::new([9u8; 20]),
+                tx.clone(),
+                &live.peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        {
+            let mut g = live.lock_write("reserve_p0");
+            g.get_pieces_mut().unwrap().reserve_piece_for_test(p0, peer_addr);
+        }
+        let handler = PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new(PeerFlowControl::new(256)),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: peer_addr,
+            incoming: true,
+            tx,
+            first_message_received: AtomicBool::new(true),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        };
+        handler.on_peer_died(None).expect("on_peer_died ok");
+
+        assert_eq!(
+            *spy.discards.lock().unwrap(),
+            vec![p0.get()],
+            "last-owner disconnect must invoke discard_abandoned_piece"
+        );
+        let g = live.lock_read("verify_requeued");
+        let pt = g.get_pieces().unwrap();
+        assert!(!pt.is_retiring(p0));
+        assert!(pt.chunks().is_piece_queued(p0));
+    }
+
+    #[tokio::test]
+    async fn full_window_single_peer_prunes_on_far_seek() {
+        let (_tmp, _session, live, spy, p0, p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6892".parse().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        // Peer has full request window (request_window = 1, 1 inflight chunk) so wait_for_request_slot_or_rotate blocks.
+        live.peers.states.insert(
+            peer_addr,
+            Peer::new_live_for_incoming_connection(
+                peer_addr,
+                Id20::new([7u8; 20]),
+                tx.clone(),
+                &live.peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        live.peers.with_live_mut(peer_addr, "unmark_choked", |l| {
+            let chunk_info = ChunkInfo {
+                piece_index: p0,
+                chunk_index: 0,
+                absolute_index: 0,
+                offset: 0,
+                size: 16384,
+            };
+            l.add_inflight_request(chunk_info);
+        });
+        {
+            let mut g = live.lock_write("reserve_p0_seek");
+            g.get_pieces_mut().unwrap().reserve_piece_for_test(p0, peer_addr);
+        }
+        let handler = Arc::new(PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new({
+                let mut fc = PeerFlowControl::new(1);
+                fc.i_am_choked = false;
+                fc
+            }),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: peer_addr,
+            incoming: false,
+            tx,
+            first_message_received: AtomicBool::new(true),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        });
+
+        let waiter = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut choked = None;
+                let mut stall = StallRotationState::new(0);
+                let mut adaptive = AdaptiveWindowState::new(Instant::now(), 0);
+                handler
+                    .wait_for_request_slot_or_rotate(&mut choked, &mut stall, &mut adaptive)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Far seek to p1 while window is full.
+        spy.active_piece.store(p1.get(), Ordering::Release);
+        live.stream_seek_epoch.fetch_add(1, Ordering::Release);
+        live.new_pieces_notify.notify_waiters();
+
+        let res = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("wait_for_request_slot_or_rotate must wake on seek")
+            .expect("join ok");
+        assert!(res);
+        assert_eq!(
+            *spy.discards.lock().unwrap(),
+            vec![p0.get()],
+            "far seek must prune abandoned piece p0 even with full request window"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_have_wakes_idle_peer_before_far_poll_timeout() {
+        let (_tmp, _session, live, _spy, p0, _p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6893".parse().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        live.peers.states.insert(
+            peer_addr,
+            Peer::new_live_for_incoming_connection(
+                peer_addr,
+                Id20::new([8u8; 20]),
+                tx.clone(),
+                &live.peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        let handler = Arc::new(PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new(PeerFlowControl::new(256)),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: peer_addr,
+            incoming: false,
+            tx,
+            first_message_received: AtomicBool::new(true),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        });
+
+        let waiter = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut new_piece_notify =
+                    std::pin::pin!(handler.state.new_pieces_notify.notified());
+                new_piece_notify.as_mut().enable();
+                let mut bitfield_notify = std::pin::pin!(handler.on_bitfield_notify.notified());
+                bitfield_notify.as_mut().enable();
+                tokio::select! {
+                    _ = tokio::time::timeout(
+                        Duration::from_millis(IDLE_POLL_FAR_MS),
+                        &mut new_piece_notify,
+                    ) => false,
+                    _ = &mut bitfield_notify => true,
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        handler.on_have(p0.get());
+        let woke_by_have = waiter.await.expect("join ok");
+        assert!(woke_by_have, "on_have must wake idle peer");
+        assert!(
+            started.elapsed() < Duration::from_millis(IDLE_POLL_FAR_MS / 2),
+            "on_have wakeup must be immediate, not wait for IDLE_POLL_FAR_MS"
+        );
     }
 }

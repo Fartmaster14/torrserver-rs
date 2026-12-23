@@ -500,6 +500,7 @@ impl AsyncRead for FileStream {
             NeedDiskRead(usize),
         }
 
+        let read_len = loop {
         let attempt = poll_try_io!(self.torrent.with_state(|s| {
             let (ct, files): (&crate::chunk_tracker::ChunkTracker, &dyn TorrentStorage) = match s {
                 crate::ManagedTorrentState::Paused(p) => (&p.chunk_tracker, &*p.files),
@@ -516,9 +517,13 @@ impl AsyncRead for FileStream {
                     } else if self.allow_dirty {
                         let avail = pieces
                             .map(|pieces| {
-                                pieces
-                                    .chunks()
-                                    .contiguous_downloaded_bytes(current.id, current.piece_offset)
+                                if pieces.is_retiring(current.id) {
+                                    0
+                                } else {
+                                    pieces
+                                        .chunks()
+                                        .contiguous_downloaded_bytes(current.id, current.piece_offset)
+                                }
                             })
                             .unwrap_or(0);
                         if avail == 0 {
@@ -550,7 +555,7 @@ impl AsyncRead for FileStream {
                     };
                     drop(g);
                     if l.files.supports_piece_eviction() {
-                        let buf = &mut tbuf.initialize_unfilled()[..read_len];
+                        let buf = tbuf.initialize_unfilled_to(read_len);
                         let res = l.files.pread_exact(self.file_id, self.position, buf);
                         drop(ppl);
                         return Ok(match res {
@@ -608,7 +613,7 @@ impl AsyncRead for FileStream {
                 return Ok(ReadAttempt::Paused);
             }
             if files.supports_piece_eviction() {
-                let buf = &mut tbuf.initialize_unfilled()[..bytes_to_read];
+                let buf = tbuf.initialize_unfilled_to(bytes_to_read);
                 return Ok(match files.pread_exact(self.file_id, self.position, buf) {
                     Ok(()) => ReadAttempt::Done(bytes_to_read),
                     Err(e) => ReadAttempt::Evicted(e),
@@ -640,7 +645,7 @@ impl AsyncRead for FileStream {
                 (n, Ok(()))
             }
             ReadAttempt::NeedDiskRead(n) => {
-                let buf = &mut tbuf.initialize_unfilled()[..n];
+                let buf = tbuf.initialize_unfilled_to(n);
                 let disk_res = poll_try_io!(self.torrent.with_storage_and_file(
                     self.file_id,
                     |files, _fi| {
@@ -668,10 +673,10 @@ impl AsyncRead for FileStream {
                 match self.torrent.evict_pieces(&[current.id]) {
                     Ok(_) => {
                         self.evict_err_retries = 0;
-                        self.streams
-                            .register_waker(self.stream_id, cx.waker().clone(), false);
                         self.torrent.wake_downloaders();
-                        return Poll::Pending;
+                        // Re-enter the locked `have`-check + register-first waker path so a
+                        // completion racing between `evict_pieces` and `register_waker` cannot hang.
+                        continue;
                     }
                     Err(evict_err) => {
                         if self.evict_err_retries < MAX_EVICT_ERR_RETRIES {
@@ -696,6 +701,8 @@ impl AsyncRead for FileStream {
             }
             return Poll::Ready(Err(std::io::Error::other(err)));
         }
+        break read_len;
+        };
 
         trace!(
             buflen = read_len,
@@ -1460,5 +1467,214 @@ mod tests {
             .parked
             .store(false, Ordering::Release);
         assert!(!streams.is_bounded_preload_only());
+    }
+
+    #[derive(Clone)]
+    struct EvictingTestStorageFactory {
+        fail_first_pread: Arc<AtomicBool>,
+        on_evict: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
+    }
+
+    impl crate::storage::StorageFactory for EvictingTestStorageFactory {
+        type Storage = EvictingTestStorage;
+        fn create(
+            &self,
+            _shared: &crate::torrent_state::ManagedTorrentShared,
+            _metadata: &TorrentMetadata,
+        ) -> anyhow::Result<Self::Storage> {
+            Ok(EvictingTestStorage {
+                fail_first_pread: Arc::clone(&self.fail_first_pread),
+                on_evict: Arc::clone(&self.on_evict),
+            })
+        }
+        fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+            crate::storage::StorageFactoryExt::boxed(self.clone())
+        }
+    }
+
+    struct EvictingTestStorage {
+        fail_first_pread: Arc<AtomicBool>,
+        on_evict: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
+    }
+
+    impl TorrentStorage for EvictingTestStorage {
+        fn init(
+            &mut self,
+            _shared: &crate::torrent_state::ManagedTorrentShared,
+            _metadata: &TorrentMetadata,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn pread_exact(&self, _file_id: usize, _offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+            if self.fail_first_pread.swap(false, Ordering::AcqRel) {
+                anyhow::bail!("simulated evicted piece");
+            }
+            buf.fill(0x55);
+            Ok(())
+        }
+        fn pwrite_all(&self, _file_id: usize, _offset: u64, _buf: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _file_id: usize, _filename: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn remove_directory_if_empty(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn ensure_file_length(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+            Ok(Box::new(EvictingTestStorage {
+                fail_first_pread: Arc::clone(&self.fail_first_pread),
+                on_evict: Arc::clone(&self.on_evict),
+            }))
+        }
+        fn supports_piece_eviction(&self) -> bool {
+            true
+        }
+        fn on_stream_event(
+            &self,
+            _stream_id: usize,
+            _file_id: usize,
+            _position: Option<(u64, u64)>,
+        ) {
+            if let Some(cb) = self.on_evict.lock().unwrap().take() {
+                cb();
+            }
+        }
+    }
+
+    async fn make_streaming_test_handle(
+        factory: EvictingTestStorageFactory,
+    ) -> (tempfile::TempDir, Arc<crate::Session>, Arc<ManagedTorrent>) {
+        use crate::storage::StorageFactoryExt;
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use sha1w::{ISha1, Sha1};
+
+        let piece_len = 16384usize;
+        let data = vec![0x55u8; piece_len];
+        let mut h = Sha1::new();
+        h.update(&data);
+        let hash = h.finish();
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name4:test12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hash);
+        torrent_bytes.extend_from_slice(b"ee");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            default_storage_factory: Some(factory.boxed()),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .expect("session");
+        let added = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add_torrent");
+        let handle = added.into_handle().expect("handle");
+        handle.wait_until_initialized().await.expect("init");
+        (dir, session, handle)
+    }
+
+    #[tokio::test]
+    async fn dirty_read_on_retiring_piece_returns_pending() {
+        let factory = EvictingTestStorageFactory {
+            fail_first_pread: Arc::new(AtomicBool::new(true)),
+            on_evict: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let (_tmp, _session, handle) = make_streaming_test_handle(factory).await;
+        let live = handle.live().expect("live");
+        let p0 = handle
+            .with_metadata(|m| m.lengths().validate_piece_index(0).unwrap())
+            .unwrap();
+        let buf = vec![0x55u8; 16384];
+        {
+            let mut g = live.lock_write("seed_retiring");
+            let pt = g.get_pieces_mut().unwrap();
+            let peer_addr: std::net::SocketAddr = "127.0.0.1:6894".parse().unwrap();
+            pt.reserve_piece_for_test(p0, peer_addr);
+            let _ = pt.mark_chunk_downloaded(&peer_binary_protocol::Piece::from_data(0, 0, &buf));
+            let _ = pt.take_inflight_with_coop_owners(p0);
+            assert!(pt.requeue_checking_piece(p0));
+            assert!(pt.is_retiring(p0));
+        }
+
+        let mut stream = handle
+            .stream_with_bounds_at(0, 0, 16384, None)
+            .await
+            .expect("stream");
+        stream.allow_dirty = true;
+        let mut out = [0u8; 64];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut out);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let poll = std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf);
+        assert!(
+            matches!(poll, Poll::Pending),
+            "dirty read on retiring piece must return Pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_pieces_completion_repoll_does_not_hang() {
+        let fail_first_pread = Arc::new(AtomicBool::new(false));
+        let factory = EvictingTestStorageFactory {
+            fail_first_pread: Arc::clone(&fail_first_pread),
+            on_evict: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let (_tmp, _session, handle) = make_streaming_test_handle(factory).await;
+        fail_first_pread.store(true, Ordering::Release);
+        let live = handle.live().expect("live");
+        let p0 = handle
+            .with_metadata(|m| m.lengths().validate_piece_index(0).unwrap())
+            .unwrap();
+        {
+            let mut g = live.lock_write("mark_have");
+            g.get_pieces_mut().unwrap().mark_piece_hash_ok(p0);
+        }
+
+        let mut stream = handle
+            .stream_with_bounds_at(0, 0, 16384, None)
+            .await
+            .expect("stream");
+        let mut out = [0u8; 64];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut out);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // First read hits simulated eviction, calls evict_pieces, loops back into locked have-check.
+        // Because p0 is now evicted (`have = false`), it must cleanly return Pending with waker registered.
+        let poll = std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf);
+        assert!(matches!(poll, Poll::Pending));
+        assert!(
+            !live.lock_read("after_evict").get_pieces().unwrap().chunks().is_piece_have(p0),
+            "p0 must be evicted after simulated miss"
+        );
+        // Complete p0 again and verify reading succeeds immediately without hanging.
+        {
+            let mut g = live.lock_write("recomplete");
+            g.get_pieces_mut().unwrap().mark_piece_hash_ok(p0);
+        }
+        let mut read_buf2 = tokio::io::ReadBuf::new(&mut out);
+        let poll2 = std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf2);
+        assert!(matches!(poll2, Poll::Ready(Ok(()))));
+        assert_eq!(read_buf2.filled().len(), 64);
     }
 }
