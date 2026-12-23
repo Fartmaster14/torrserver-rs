@@ -37,6 +37,8 @@ pub struct TorrDb {
     read_only: bool,
     backend: DbBackend,
     json_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    fail_upsert: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TorrDb {
@@ -109,6 +111,8 @@ impl TorrDb {
             read_only,
             backend,
             json_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            fail_upsert: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         let legacy_path = data_dir.join("config.db");
@@ -289,9 +293,19 @@ impl TorrDb {
         if self.read_only {
             bail!("read-only DB mode");
         }
+        #[cfg(test)]
+        if self.fail_upsert.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("injected upsert_torrent failure");
+        }
         let hash = record.hash.to_ascii_lowercase();
         let bytes = serde_json::to_vec(record)?;
         self.put_raw(TORRENTS_TABLE, &hash, &bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_upsert(&self, fail: bool) {
+        self.fail_upsert
+            .store(fail, std::sync::atomic::Ordering::Release);
     }
 
     pub fn get_torrent(&self, hash: &str) -> anyhow::Result<Option<TorrentDBRecord>> {
@@ -306,9 +320,16 @@ impl TorrDb {
     pub fn list_torrents(&self) -> anyhow::Result<Vec<TorrentDBRecord>> {
         let entries = self.list_raw(TORRENTS_TABLE)?;
         let mut out = Vec::with_capacity(entries.len());
-        for (_, bytes) in entries {
-            if let Ok(rec) = serde_json::from_slice::<TorrentDBRecord>(&bytes) {
-                out.push(rec);
+        for (k, bytes) in entries {
+            match serde_json::from_slice::<TorrentDBRecord>(&bytes) {
+                Ok(rec) => out.push(rec),
+                Err(err) => {
+                    tracing::warn!(
+                        key = %k,
+                        error = %err,
+                        "skipping undecodable torrent record in redb"
+                    );
+                }
             }
         }
         out.sort_by(|a, b| {
@@ -939,5 +960,33 @@ mod tests {
             128 * 1024 * 1024,
             "committed redb B must win over interrupted JSON publish (I7)"
         );
+    }
+
+    #[test]
+    fn list_torrents_skips_corrupt_record_and_loads_valid_ones() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+        let valid = TorrentDBRecord {
+            hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            title: "Valid".to_owned(),
+            category: String::new(),
+            poster: String::new(),
+            data: String::new(),
+            timestamp: 100,
+            size: 1024,
+            trackers: Vec::new(),
+            info_bytes: bytes::Bytes::new(),
+        };
+        db.upsert_torrent(&valid).expect("upsert valid");
+        db.put_raw(
+            TORRENTS_TABLE,
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            b"{not-valid-json",
+        )
+        .expect("insert corrupt");
+
+        let list = db.list_torrents().expect("list must skip corrupt record");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].hash, valid.hash);
     }
 }

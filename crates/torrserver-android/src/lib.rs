@@ -116,7 +116,9 @@ impl<S: Subscriber> Layer<S> for PureRustAndroidLogLayer {
 struct RunningServerHandle {
     cancel: CancellationToken,
     done: Arc<(Mutex<bool>, Condvar)>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
     joined: Arc<(Mutex<bool>, Condvar)>,
+    supervisor_tid: std::thread::ThreadId,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -135,6 +137,8 @@ enum LifecycleState {
     Starting {
         generation: u64,
         config: RunningConfigFingerprint,
+        stop_requested: bool,
+        exited: Arc<(Mutex<bool>, Condvar)>,
     },
     Running {
         generation: u64,
@@ -146,6 +150,23 @@ enum LifecycleState {
         handle: RunningServerHandle,
     },
 }
+
+struct ExitedSignalGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ExitedSignalGuard {
+    fn drop(&mut self) {
+        signal_condvar(&self.0);
+    }
+}
+
+#[cfg(test)]
+struct TestStartingGate {
+    entered_tx: mpsc::Sender<()>,
+    release_rx: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static TEST_STARTING_GATE: Mutex<Option<TestStartingGate>> = Mutex::new(None);
 
 static INIT_ONCE: Once = Once::new();
 static LIFECYCLE_LOCK: Mutex<LifecycleState> = Mutex::new(LifecycleState::Stopped);
@@ -178,9 +199,8 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn wait_condvar_until(cv_pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+fn wait_condvar_deadline(cv_pair: &(Mutex<bool>, Condvar), deadline: Instant) -> bool {
     let (lk, cv) = cv_pair;
-    let deadline = Instant::now() + timeout;
     let mut guard = lock_unpoisoned(lk);
     while !*guard {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -251,6 +271,7 @@ fn start_server_inner(
         worker_threads,
     };
 
+    let exited = Arc::new((Mutex::new(false), Condvar::new()));
     let my_generation = {
         let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
         match &*state {
@@ -275,6 +296,8 @@ fn start_server_inner(
                 *state = LifecycleState::Starting {
                     generation: gen_id,
                     config: incoming_fp.clone(),
+                    stop_requested: false,
+                    exited: Arc::clone(&exited),
                 };
                 gen_id
             }
@@ -286,6 +309,7 @@ fn start_server_inner(
         if matches!(&*state, LifecycleState::Starting { generation, .. } if *generation == my_generation)
         {
             *state = LifecycleState::Stopped;
+            signal_condvar(&exited);
         }
     };
 
@@ -337,6 +361,7 @@ fn start_server_inner(
     let thread_cancel = cancel.clone();
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let thread_done = Arc::clone(&done);
+    let thread_exited = Arc::clone(&exited);
     let joined = Arc::new((Mutex::new(false), Condvar::new()));
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), FfiServerError>>(1);
     let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
@@ -345,6 +370,15 @@ fn start_server_inner(
     let spawn_res = std::thread::Builder::new()
         .name("torrserver-main".to_owned())
         .spawn(move || {
+            // First local so it drops strictly last (after on_stopped, bind failure, or go_rx drop).
+            let _exited_guard = ExitedSignalGuard(thread_exited);
+
+            #[cfg(test)]
+            if let Some(gate) = lock_unpoisoned(&TEST_STARTING_GATE).take() {
+                let _ = gate.entered_tx.send(());
+                let _ = gate.release_rx.recv();
+            }
+
             let bound = match runtime.block_on(BoundEmbeddedServer::bind(app_config, bind_addr)) {
                 Ok(server) => server,
                 Err(err) => {
@@ -421,21 +455,48 @@ fn start_server_inner(
             });
         }
     };
+    let supervisor_tid = join_handle.thread().id();
 
     match ready_rx.recv() {
         Ok(Ok(())) => {
-            {
+            let cancelled = {
                 let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
-                *state = LifecycleState::Running {
-                    generation: my_generation,
-                    config: running_fp,
-                    handle: RunningServerHandle {
-                        cancel,
-                        done,
-                        joined,
-                        thread: Some(join_handle),
-                    },
+                let stop_requested = matches!(
+                    &*state,
+                    LifecycleState::Starting {
+                        generation,
+                        stop_requested: true,
+                        ..
+                    } if *generation == my_generation
+                );
+                let handle = RunningServerHandle {
+                    cancel,
+                    done,
+                    exited,
+                    joined,
+                    supervisor_tid,
+                    thread: Some(join_handle),
                 };
+                if stop_requested {
+                    *state = LifecycleState::Stopping {
+                        generation: my_generation,
+                        handle,
+                    };
+                    true
+                } else {
+                    *state = LifecycleState::Running {
+                        generation: my_generation,
+                        config: running_fp,
+                        handle,
+                    };
+                    false
+                }
+            };
+            if cancelled {
+                drop(go_tx);
+                return Err(FfiServerError::InitFailed {
+                    msg: "server startup cancelled by stop_server".to_owned(),
+                });
             }
             let _ = go_tx.send(());
             Ok(())
@@ -457,64 +518,132 @@ fn start_server_inner(
 
 fn stop_server_with_timeout(wait_timeout: Duration) -> Result<(), FfiServerError> {
     init_logging_and_panic_hook();
+    let deadline = Instant::now() + wait_timeout;
 
-    let (my_generation, cancel, done, joined) = {
+    enum StopPlan {
+        Starting {
+            generation: u64,
+            exited: Arc<(Mutex<bool>, Condvar)>,
+        },
+        Active {
+            generation: u64,
+            cancel: CancellationToken,
+            done: Arc<(Mutex<bool>, Condvar)>,
+            exited: Arc<(Mutex<bool>, Condvar)>,
+            supervisor_tid: std::thread::ThreadId,
+        },
+    }
+
+    let plan = {
         let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
         let prev = std::mem::replace(&mut *state, LifecycleState::Stopped);
         match prev {
             LifecycleState::Stopped => return Ok(()),
-            LifecycleState::Starting { generation, config } => {
-                *state = LifecycleState::Starting { generation, config };
-                return Err(FfiServerError::InitFailed {
-                    msg: "cannot stop server while startup is in progress".to_owned(),
-                });
+            LifecycleState::Starting {
+                generation,
+                config,
+                exited,
+                ..
+            } => {
+                let exited_clone = Arc::clone(&exited);
+                *state = LifecycleState::Starting {
+                    generation,
+                    config,
+                    stop_requested: true,
+                    exited,
+                };
+                StopPlan::Starting {
+                    generation,
+                    exited: exited_clone,
+                }
             }
             LifecycleState::Running {
                 generation, handle, ..
-            } => {
-                let cancel = handle.cancel.clone();
-                let done = Arc::clone(&handle.done);
-                let joined = Arc::clone(&handle.joined);
-                *state = LifecycleState::Stopping { generation, handle };
-                (generation, cancel, done, joined)
             }
-            LifecycleState::Stopping { generation, handle } => {
+            | LifecycleState::Stopping { generation, handle } => {
                 let cancel = handle.cancel.clone();
                 let done = Arc::clone(&handle.done);
-                let joined = Arc::clone(&handle.joined);
+                let exited = Arc::clone(&handle.exited);
+                let supervisor_tid = handle.supervisor_tid;
                 *state = LifecycleState::Stopping { generation, handle };
-                (generation, cancel, done, joined)
+                StopPlan::Active {
+                    generation,
+                    cancel,
+                    done,
+                    exited,
+                    supervisor_tid,
+                }
             }
         }
     };
 
-    cancel.cancel();
+    let my_generation = match plan {
+        StopPlan::Starting { generation, exited } => {
+            if !wait_condvar_deadline(&exited, deadline) {
+                return Err(FfiServerError::InitFailed {
+                    msg: "timed out waiting for cancelled server startup to exit".to_owned(),
+                });
+            }
+            generation
+        }
+        StopPlan::Active {
+            generation,
+            cancel,
+            done,
+            exited,
+            supervisor_tid,
+        } => {
+            cancel.cancel();
+            if !wait_condvar_deadline(&done, deadline) {
+                return Err(FfiServerError::InitFailed {
+                    msg: "timed out waiting for embedded server to stop".to_owned(),
+                });
+            }
+            if std::thread::current().id() == supervisor_tid {
+                return Ok(());
+            }
+            if !wait_condvar_deadline(&exited, deadline) {
+                return Err(FfiServerError::InitFailed {
+                    msg: "timed out waiting for embedded server callback/thread exit".to_owned(),
+                });
+            }
+            generation
+        }
+    };
 
-    let finished = wait_condvar_until(&done, wait_timeout);
-    if !finished {
-        return Err(FfiServerError::InitFailed {
-            msg: "timed out waiting for embedded server to stop".to_owned(),
-        });
+    // Shared post-`exited` join tail.
+    enum TailAction {
+        Join {
+            th: std::thread::JoinHandle<()>,
+            joined: Arc<(Mutex<bool>, Condvar)>,
+        },
+        WaitJoined(Arc<(Mutex<bool>, Condvar)>),
+        Done,
     }
 
-    let current_tid = std::thread::current().id();
-    let take_res = {
+    let tail = {
         let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
         match &mut *state {
             LifecycleState::Stopping { generation, handle } if *generation == my_generation => {
-                match handle.thread.as_ref() {
-                    Some(th) if th.thread().id() == current_tid => Ok(None),
-                    Some(_) => Ok(Some(handle.thread.take())),
-                    None => Err(()),
+                if let Some(th) = handle.thread.take() {
+                    TailAction::Join {
+                        th,
+                        joined: Arc::clone(&handle.joined),
+                    }
+                } else {
+                    TailAction::WaitJoined(Arc::clone(&handle.joined))
                 }
             }
-            _ => return Ok(()),
+            // Leave Starting -> Stopped transition strictly to `clear_starting`.
+            LifecycleState::Starting { generation, .. } if *generation == my_generation => {
+                TailAction::Done
+            }
+            _ => TailAction::Done,
         }
     };
 
-    match take_res {
-        Ok(None) => Ok(()),
-        Ok(Some(Some(th))) => {
+    match tail {
+        TailAction::Join { th, joined } => {
             let _ = th.join();
             {
                 let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
@@ -526,11 +655,11 @@ fn stop_server_with_timeout(wait_timeout: Duration) -> Result<(), FfiServerError
             signal_condvar(&joined);
             Ok(())
         }
-        Ok(Some(None)) => Ok(()),
-        Err(()) => {
-            let _ = wait_condvar_until(&joined, Duration::from_secs(2));
+        TailAction::WaitJoined(joined) => {
+            let _ = wait_condvar_deadline(&joined, deadline);
             Ok(())
         }
+        TailAction::Done => Ok(()),
     }
 }
 
@@ -836,7 +965,9 @@ mod tests {
                 handle: RunningServerHandle {
                     cancel: CancellationToken::new(),
                     done: Arc::new((Mutex::new(false), Condvar::new())),
+                    exited: Arc::new((Mutex::new(false), Condvar::new())),
                     joined: Arc::new((Mutex::new(false), Condvar::new())),
+                    supervisor_tid: std::thread::current().id(),
                     thread: None,
                 },
             };
@@ -945,14 +1076,18 @@ mod tests {
         // (b) Hung supervisor exceeding short stop timeout keeps is_server_stopping() == true,
         // rejects start_server(), and finishes cleanly once unblocked.
         let hung_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let hung_exited = Arc::new((Mutex::new(false), Condvar::new()));
         let hung_joined = Arc::new((Mutex::new(false), Condvar::new()));
         let hung_cancel = CancellationToken::new();
         let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
         let thread_done = Arc::clone(&hung_done);
+        let thread_exited = Arc::clone(&hung_exited);
         let hung_thread = std::thread::spawn(move || {
+            let _exited_guard = ExitedSignalGuard(thread_exited);
             let _ = unblock_rx.recv();
             signal_condvar(&thread_done);
         });
+        let hung_tid = hung_thread.thread().id();
         let hung_gen = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
         {
             let mut st = lock_unpoisoned(&LIFECYCLE_LOCK);
@@ -969,7 +1104,9 @@ mod tests {
                 handle: RunningServerHandle {
                     cancel: hung_cancel,
                     done: hung_done,
+                    exited: hung_exited,
                     joined: hung_joined,
+                    supervisor_tid: hung_tid,
                     thread: Some(hung_thread),
                 },
             };
@@ -1032,5 +1169,146 @@ mod tests {
             "stale supervisor thread must never clear newer Running state"
         );
         stop_server();
+    }
+
+    #[test]
+    fn ffi_stop_during_starting_cancels_startup_and_allows_immediate_restart() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir_a = tempfile::TempDir::new().expect("dir_a");
+        let dir_b = tempfile::TempDir::new().expect("dir_b");
+        let bind_a = alloc_ephemeral_addr();
+        let bind_b = alloc_ephemeral_addr();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        *lock_unpoisoned(&TEST_STARTING_GATE) = Some(TestStartingGate {
+            entered_tx,
+            release_rx,
+        });
+
+        let start_thread = std::thread::spawn(move || {
+            start_server(
+                FfiServerConfig {
+                    bind_addr: bind_a,
+                    data_dir: dir_a.path().to_string_lossy().into_owned(),
+                    read_only: false,
+                    http_auth: false,
+                    search_without_auth: false,
+                    worker_threads: 2,
+                },
+                Box::new(TestCallback {
+                    tx: mpsc::channel().0,
+                }),
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("supervisor must enter Starting gate");
+
+        let stop_thread = std::thread::spawn(|| stop_server_with_timeout(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).expect("release starting gate");
+
+        let start_res = start_thread.join().expect("start thread join");
+        assert!(
+            start_res.is_err(),
+            "start_server cancelled during Starting must return Err, got {start_res:?}"
+        );
+        stop_thread
+            .join()
+            .expect("stop thread join")
+            .expect("stop_server during Starting must succeed");
+        assert!(!is_server_running());
+        assert!(!is_server_stopping());
+
+        // Immediate restart with different config must succeed cleanly.
+        start_server(
+            FfiServerConfig {
+                bind_addr: bind_b,
+                data_dir: dir_b.path().to_string_lossy().into_owned(),
+                read_only: false,
+                http_auth: false,
+                search_without_auth: false,
+                worker_threads: 2,
+            },
+            Box::new(TestCallback {
+                tx: mpsc::channel().0,
+            }),
+        )
+        .expect("immediate restart after Starting cancel");
+        assert!(is_server_running());
+        stop_server();
+    }
+
+    struct BlockingCallback {
+        entered_tx: mpsc::Sender<()>,
+        release_rx: StdMutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ServerLifecycleCallback for BlockingCallback {
+        fn on_stopped(&self, _reason: String) {
+            let _ = self.entered_tx.send(());
+            if let Some(rx) = self
+                .release_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_blocking_on_stopped_callback_times_out_stop_and_cleans_up_on_release() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bind_addr = alloc_ephemeral_addr();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        start_server(
+            FfiServerConfig {
+                bind_addr: bind_addr.clone(),
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                read_only: false,
+                http_auth: false,
+                search_without_auth: false,
+                worker_threads: 2,
+            },
+            Box::new(BlockingCallback {
+                entered_tx,
+                release_rx: StdMutex::new(Some(release_rx)),
+            }),
+        )
+        .expect("start_server");
+
+        let mut stream = std::net::TcpStream::connect(&bind_addr).expect("connect");
+        stream
+            .write_all(
+                b"GET /shutdown/block_cb HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write shutdown");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_stopped must be entered");
+
+        let stop_res = stop_server_with_timeout(Duration::from_millis(200));
+        assert!(
+            stop_res.is_err(),
+            "stop_server_with_timeout must time out while on_stopped is blocked"
+        );
+        assert!(is_server_stopping());
+
+        release_tx.send(()).expect("release on_stopped");
+        stop_server_with_timeout(Duration::from_secs(3))
+            .expect("cleanup must succeed once on_stopped returns");
+        assert!(!is_server_stopping());
+        assert!(!is_server_running());
     }
 }

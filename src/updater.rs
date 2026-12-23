@@ -529,8 +529,15 @@ impl UpdateManager {
             .map_err(|err| UpdateApplyError::Internal(err.into()))?
             .map_err(UpdateApplyError::Internal)?;
 
-        swap_binary_in_place(exe_path, &tmp_path).map_err(UpdateApplyError::Internal)?;
-        let _ = tmp_guard.disarm();
+        let exe_owned = exe_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            swap_binary_in_place(&exe_owned, &tmp_path)?;
+            let _ = tmp_guard.disarm();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|err| UpdateApplyError::Internal(err.into()))?
+        .map_err(UpdateApplyError::Internal)?;
 
         let latest_version = check.latest_version.clone();
         tokio::spawn(async move {

@@ -709,7 +709,7 @@ impl TorrEngine {
         let ram_factory = TorrRamStorageFactory::new(cap, readahead);
 
         let torrents = DashMap::new();
-        for rec in db.list_torrents().unwrap_or_default() {
+        for rec in db.list_torrents()? {
             let key = rec.hash.to_ascii_lowercase();
             torrents.insert(
                 key,
@@ -1298,8 +1298,9 @@ impl TorrEngine {
                 AddTorrentResponse::ListOnly(_) => bail!("unexpected list_only response"),
             };
 
-            if let Some(status) =
-                self.try_register_handle(&sess, session_gen_before, handle.clone(), meta)?
+            if let Some(status) = self
+                .try_register_handle(&sess, session_gen_before, handle.clone(), meta)
+                .await?
             {
                 return Ok(status);
             }
@@ -1882,7 +1883,7 @@ impl TorrEngine {
         });
     }
 
-    fn try_register_handle(
+    async fn try_register_handle(
         &self,
         sess: &Arc<Session>,
         session_gen_before: u64,
@@ -1897,11 +1898,13 @@ impl TorrEngine {
             .inner
             .torrents
             .remove_if(&hash, |_, v| v.read().removed);
+        let mut created_new_entry = false;
         let entry_arc = self
             .inner
             .torrents
             .entry(hash.clone())
             .or_insert_with(|| {
+                created_new_entry = true;
                 Arc::new(RwLock::new(ManagedEntry {
                     hash: hash.clone(),
                     id20: Some(id20),
@@ -1915,7 +1918,7 @@ impl TorrEngine {
                     trackers: Vec::new(),
                     info_bytes: Bytes::new(),
                     stat: TorrentStat::TorrentAdded,
-                    saved_in_db: meta.save_to_db,
+                    saved_in_db: false,
                     handle: None,
                     file_map: Vec::new(),
                     file_stats_cache: Arc::from([]),
@@ -1938,7 +1941,7 @@ impl TorrEngine {
             })
             .clone();
 
-        {
+        let prev_snapshot = {
             let mut entry = entry_arc.write();
             let session_still_current = self.inner.session_generation.load(Ordering::Acquire)
                 == session_gen_before
@@ -1961,6 +1964,17 @@ impl TorrEngine {
             {
                 return Ok(None);
             }
+            let snap = (
+                entry.title.clone(),
+                entry.poster.clone(),
+                entry.poster_lookup_started,
+                entry.category.clone(),
+                entry.data.clone(),
+                entry.trackers.clone(),
+                entry.stat,
+                entry.saved_in_db,
+                entry.handle.clone(),
+            );
             if !meta.title.is_empty() {
                 entry.title = meta.title.to_owned();
             }
@@ -1981,15 +1995,68 @@ impl TorrEngine {
                 entry.trackers.clear();
             }
             entry.sync_from_handle(&handle);
-        }
+            snap
+        };
 
         if meta.save_to_db && !self.inner.config.read_only {
-            let _db_guard = self.inner.db_mutation_lock.lock();
-            let rec = entry_arc.read().to_db_record();
-            self.inner.db.upsert_torrent(&rec)?;
-            let mut entry = entry_arc.write();
-            if !entry.removed {
-                entry.saved_in_db = true;
+            let db_res = {
+                let _db_guard = self.inner.db_mutation_lock.lock();
+                let rec = entry_arc.read().to_db_record();
+                self.inner.db.upsert_torrent(&rec)
+            };
+            match db_res {
+                Ok(()) => {
+                    let mut entry = entry_arc.write();
+                    if !entry.removed {
+                        entry.saved_in_db = true;
+                    }
+                }
+                Err(err) => {
+                    let prev_handle = prev_snapshot.8;
+                    if created_new_entry {
+                        {
+                            let mut entry = entry_arc.write();
+                            entry.removed = true;
+                            entry.handle = None;
+                            entry.info_notify.notify_waiters();
+                        }
+                        let _ = self
+                            .inner
+                            .torrents
+                            .remove_if(&hash, |_, v| Arc::ptr_eq(v, &entry_arc));
+                        if sess
+                            .get(TorrentIdOrHash::Id(handle.id()))
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
+                        {
+                            let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
+                        }
+                        self.inner.ram_factory.remove_cache(&id20);
+                    } else {
+                        {
+                            let mut entry = entry_arc.write();
+                            entry.title = prev_snapshot.0;
+                            entry.poster = prev_snapshot.1;
+                            entry.poster_lookup_started = prev_snapshot.2;
+                            entry.category = prev_snapshot.3;
+                            entry.data = prev_snapshot.4;
+                            entry.trackers = prev_snapshot.5;
+                            entry.stat = prev_snapshot.6;
+                            entry.saved_in_db = prev_snapshot.7;
+                            entry.handle = prev_handle.clone();
+                            entry.info_notify.notify_waiters();
+                        }
+                        if prev_handle.is_none() {
+                            if sess
+                                .get(TorrentIdOrHash::Id(handle.id()))
+                                .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
+                            {
+                                let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
+                            }
+                            self.inner.ram_factory.remove_cache(&id20);
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
 
@@ -2193,6 +2260,7 @@ impl TorrEngine {
                 .read()
                 .as_ref()
                 .is_some_and(|cur| Arc::ptr_eq(cur, &sess));
+        let mut meta_changed = false;
         let stale_outcome = {
             let still_tracked = self
                 .inner
@@ -2243,10 +2311,13 @@ impl TorrEngine {
                     Some(None),
                 ))
             } else {
+                let before = WakeMetaSnapshot::from_entry(&entry);
                 entry.waking = false;
                 entry.activate_cancel = None;
                 entry.stat = TorrentStat::TorrentWorking;
                 entry.sync_from_handle(&handle);
+                let after = WakeMetaSnapshot::from_entry(&entry);
+                meta_changed = wake_meta_changed(&before, &after);
                 wake_guard.disarm();
                 entry.info_notify.notify_waiters();
                 None
@@ -2260,21 +2331,39 @@ impl TorrEngine {
             bail!(reason);
         }
 
-        if saved_in_db && !self.inner.config.read_only {
-            let _db_guard = self.inner.db_mutation_lock.lock();
-            let still_valid = self
-                .inner
-                .torrents
-                .get(&key)
-                .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc));
-            if still_valid {
-                let rec_opt = {
-                    let e = entry_arc.read();
-                    (!e.removed && e.saved_in_db).then(|| e.to_db_record())
-                };
-                if let Some(rec) = rec_opt {
-                    let _ = self.inner.db.upsert_torrent(&rec);
+        if saved_in_db && meta_changed && !self.inner.config.read_only {
+            let inner = Arc::clone(&self.inner);
+            let entry_arc_db = Arc::clone(&entry_arc);
+            let key_db = key.clone();
+            let join_res = tokio::task::spawn_blocking(move || {
+                let _db_guard = inner.db_mutation_lock.lock();
+                let still_valid = inner
+                    .torrents
+                    .get(&key_db)
+                    .is_some_and(|cur| Arc::ptr_eq(cur.value(), &entry_arc_db));
+                if still_valid {
+                    let rec_opt = {
+                        let e = entry_arc_db.read();
+                        (!e.removed && e.saved_in_db).then(|| e.to_db_record())
+                    };
+                    if let Some(rec) = rec_opt
+                        && let Err(err) = inner.db.upsert_torrent(&rec)
+                    {
+                        tracing::warn!(
+                            hash = %key_db,
+                            error = %err,
+                            "failed to persist updated metadata after waking torrent"
+                        );
+                    }
                 }
+            })
+            .await;
+            if let Err(err) = join_res {
+                tracing::warn!(
+                    hash = %key,
+                    error = %err,
+                    "wake metadata persistence task failed to join"
+                );
             }
         }
 
@@ -3368,7 +3457,8 @@ impl TorrEngine {
                 data: "",
                 save_to_db,
             },
-        )?
+        )
+        .await?
         .context("concurrent drop interrupted add_torrent_bytes_with_peers")
     }
 
@@ -3888,6 +3978,32 @@ fn strip_magnet_trackers(url: &str, hash: Option<&str>) -> String {
     } else {
         format!("magnet:?{}", parts.join("&"))
     }
+}
+
+#[derive(Clone)]
+struct WakeMetaSnapshot {
+    info_len: usize,
+    size: i64,
+    title: String,
+    name: String,
+}
+
+impl WakeMetaSnapshot {
+    fn from_entry(entry: &ManagedEntry) -> Self {
+        Self {
+            info_len: entry.info_bytes.len(),
+            size: entry.size,
+            title: entry.title.clone(),
+            name: entry.name.clone(),
+        }
+    }
+}
+
+fn wake_meta_changed(before: &WakeMetaSnapshot, after: &WakeMetaSnapshot) -> bool {
+    before.info_len != after.info_len
+        || before.size != after.size
+        || before.title != after.title
+        || before.name != after.name
 }
 
 struct PreloadSegmentCtx<'a> {
@@ -7733,5 +7849,228 @@ mod tests {
         drop(lock_guard);
         assert!(waiter.await.expect("join ok").is_err());
         assert!(engine.inner.session.read().is_none());
+    }
+
+    #[test]
+    fn wake_meta_changed_detects_changes() {
+        let base = WakeMetaSnapshot {
+            info_len: 10,
+            size: 100,
+            title: "A".to_owned(),
+            name: "a.mkv".to_owned(),
+        };
+        assert!(!wake_meta_changed(&base, &base));
+        assert!(wake_meta_changed(
+            &base,
+            &WakeMetaSnapshot {
+                info_len: 11,
+                ..base.clone()
+            }
+        ));
+        assert!(wake_meta_changed(
+            &base,
+            &WakeMetaSnapshot {
+                size: 200,
+                ..base.clone()
+            }
+        ));
+        assert!(wake_meta_changed(
+            &base,
+            &WakeMetaSnapshot {
+                title: "B".to_owned(),
+                ..base.clone()
+            }
+        ));
+        assert!(wake_meta_changed(
+            &base,
+            &WakeMetaSnapshot {
+                name: "b.mkv".to_owned(),
+                ..base.clone()
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_torrent_bytes_db_failure_rolls_back_new_and_preserves_existing() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), false)
+                .expect("engine");
+
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x77u8; piece_len];
+        let hash_bytes = Sha1::digest(&data);
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name12:rollback.bin12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hash_bytes);
+        torrent_bytes.extend_from_slice(b"ee");
+        let raw = Bytes::from(torrent_bytes);
+
+        // (a) New entry: DB failure rolls back entry, session handle, and RAM cache.
+        engine.inner.db.set_fail_upsert(true);
+        let err = engine
+            .add_torrent_bytes(raw.clone(), "NewTitle", "", "", "", true)
+            .await;
+        assert!(err.is_err(), "expected DB failure to propagate");
+        assert!(engine.list_torrents().is_empty());
+        let sess = engine.ensure_session().await.expect("session");
+        assert_eq!(sess.with_torrents(|it| it.count()), 0);
+        engine.inner.db.set_fail_upsert(false);
+
+        // (b) Existing AlreadyManaged entry: DB failure restores title/saved_in_db and keeps handle/cache.
+        let added = engine
+            .add_torrent_bytes(raw.clone(), "OriginalTitle", "", "", "", true)
+            .await
+            .expect("add original");
+        let hash = added.hash.clone();
+        engine.inner.db.set_fail_upsert(true);
+        let err2 = engine
+            .add_torrent_bytes(raw, "OverwrittenTitle", "", "", "", true)
+            .await;
+        assert!(err2.is_err());
+        engine.inner.db.set_fail_upsert(false);
+
+        let entry_arc = engine
+            .inner
+            .torrents
+            .get(&hash)
+            .expect("entry preserved")
+            .clone();
+        {
+            let entry = entry_arc.read();
+            assert_eq!(entry.title, "OriginalTitle");
+            assert!(entry.saved_in_db);
+            assert!(entry.handle.is_some());
+        }
+        assert!(engine.get_ram_cache_for_hash(&hash).is_some());
+        engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wake_saved_torrent_with_empty_info_bytes_persists_updated_metadata() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), false)
+                .expect("engine");
+
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x44u8; piece_len];
+        let hash_bytes = Sha1::digest(&data);
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name12:wakemeta.bin12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hash_bytes);
+        torrent_bytes.extend_from_slice(b"ee");
+        let raw = Bytes::from(torrent_bytes);
+
+        let added = engine
+            .add_torrent_bytes(raw.clone(), "", "", "", "", true)
+            .await
+            .expect("add torrent");
+        let hash = added.hash.clone();
+        // Drop handle from session, clear DB-persisted info_bytes/size/title in entry to simulate wake refresh.
+        {
+            let entry_arc = engine.inner.torrents.get(&hash).unwrap().clone();
+            let mut e = entry_arc.write();
+            e.handle = None;
+            e.stat = TorrentStat::TorrentInDB;
+            e.info_bytes = raw;
+            e.size = 0;
+            e.name.clear();
+        }
+        let stale_rec = TorrentDBRecord {
+            hash: hash.clone(),
+            title: String::new(),
+            category: String::new(),
+            poster: String::new(),
+            data: String::new(),
+            timestamp: 1,
+            size: 0,
+            trackers: Vec::new(),
+            info_bytes: Bytes::new(),
+        };
+        engine
+            .inner
+            .db
+            .upsert_torrent(&stale_rec)
+            .expect("seed stale rec");
+
+        // Pre-add to session as handle-less wake: wake_torrent_inner will re-add from entry.info_bytes.
+        let sess = engine.ensure_session().await.expect("session");
+        let id20 = <librqbit_core::hash_id::Id20 as std::str::FromStr>::from_str(&hash).unwrap();
+        let _ = sess
+            .delete(librqbit::api::TorrentIdOrHash::Hash(id20), false)
+            .await;
+
+        let woken = engine.wake_torrent(&hash).await.expect("wake_torrent");
+        assert!(woken.torrent_size > 0);
+        let stored = engine
+            .inner
+            .db
+            .get_torrent(&hash)
+            .expect("get_torrent")
+            .expect("record exists");
+        assert_eq!(stored.size, piece_len as i64);
+        assert!(!stored.info_bytes.is_empty());
+        engine.stop().await;
     }
 }
