@@ -236,6 +236,97 @@ pub struct BTSets {
     pub torrserve_compat: bool,
 }
 
+fn canonicalize_object_keys(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    canonical_keys: &[&str],
+) {
+    let old = std::mem::take(map);
+    let mut exact = Vec::new();
+    let mut folded = Vec::new();
+    for (k, v) in old {
+        if let Some(&canon) = canonical_keys.iter().find(|&&c| c == k) {
+            exact.push((canon.to_owned(), v));
+        } else if let Some(&canon) = canonical_keys.iter().find(|&&c| c.eq_ignore_ascii_case(&k)) {
+            folded.push((canon.to_owned(), v));
+        } else {
+            exact.push((k, v));
+        }
+    }
+    // Insert case-folded matches first so exact-case keys always take precedence.
+    for (k, v) in folded {
+        map.entry(k).or_insert(v);
+    }
+    for (k, v) in exact {
+        map.insert(k, v);
+    }
+}
+
+/// Canonicalizes `BTSets`, `TMDBSettings`, and `TorznabUrls` JSON keys case-insensitively
+/// with exact-case precedence, matching Go `encoding/json` behavior.
+pub(crate) fn canonicalize_btsets_json(val: &mut serde_json::Value) {
+    const BTSETS_KEYS: &[&str] = &[
+        "CacheSize",
+        "ReaderReadAHead",
+        "PreloadCache",
+        "UseDisk",
+        "TorrentsSavePath",
+        "RemoveCacheOnDrop",
+        "ForceEncrypt",
+        "RetrackersMode",
+        "TrackersListURL",
+        "DefaultTrackers",
+        "TorrentDisconnectTimeout",
+        "EnableDebug",
+        "EnableDLNA",
+        "EnableBonjour",
+        "FriendlyName",
+        "EnableRutorSearch",
+        "EnableTorznabSearch",
+        "TorznabUrls",
+        "TMDBSettings",
+        "EnableIPv6",
+        "DisableTCP",
+        "DisableUTP",
+        "DisableUPNP",
+        "DisableDHT",
+        "DisablePEX",
+        "DisableUpload",
+        "DownloadRateLimit",
+        "UploadRateLimit",
+        "ConnectionsLimit",
+        "PeersListenPort",
+        "EnableLPD",
+        "LPDIPv6",
+        "SslPort",
+        "SslCert",
+        "SslKey",
+        "ResponsiveMode",
+        "ShowFSActiveTorr",
+        "StoreSettingsInJson",
+        "StoreViewedInJson",
+        "TrackTimecode",
+        "MergeAllM3U",
+        "TorrServeCompat",
+    ];
+    const TMDB_KEYS: &[&str] = &["APIKey", "APIURL", "ImageURL", "ImageURLRu"];
+    const TORZNAB_KEYS: &[&str] = &["Host", "Key", "Name", "Categories", "CatType"];
+
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+    canonicalize_object_keys(root, BTSETS_KEYS);
+    if let Some(serde_json::Value::Object(tmdb)) = root.get_mut("TMDBSettings") {
+        canonicalize_object_keys(tmdb, TMDB_KEYS);
+    }
+    if let Some(serde_json::Value::Array(items)) = root.get_mut("TorznabUrls") {
+        for item in items {
+            if let serde_json::Value::Object(tz) = item {
+                canonicalize_object_keys(tz, TORZNAB_KEYS);
+            }
+        }
+    }
+}
+
 impl Default for BTSets {
     fn default() -> Self {
         Self {

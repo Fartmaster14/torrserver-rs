@@ -94,10 +94,20 @@ pub struct MappedTorrentFile {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedFileForStream {
+    pub file: MappedTorrentFile,
+    pub timestamp: i64,
+    pub entry_generation: u64,
+    pub session_generation: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ParsedLink {
     pub hash: Option<String>,
     pub normalized_url: String,
     pub display_name: Option<String>,
+    pub poster: Option<String>,
+    pub category: Option<String>,
     pub trackers: Vec<String>,
 }
 
@@ -1367,12 +1377,24 @@ impl TorrEngine {
                     } else {
                         if !title.is_empty() {
                             entry.title = title.to_owned();
+                        } else if entry.title.is_empty()
+                            && let Some(ref dn) = parsed.display_name
+                        {
+                            entry.title = dn.clone();
                         }
                         if !poster.is_empty() {
                             entry.poster = poster.to_owned();
+                        } else if entry.poster.is_empty()
+                            && let Some(ref p) = parsed.poster
+                        {
+                            entry.poster = p.clone();
                         }
                         if !category.is_empty() {
                             entry.category = category.to_owned();
+                        } else if entry.category.is_empty()
+                            && let Some(ref c) = parsed.category
+                        {
+                            entry.category = c.clone();
                         }
                         if !data.is_empty() {
                             entry.data = data.to_owned();
@@ -1480,6 +1502,11 @@ impl TorrEngine {
 
             let id20 = parse_id20(&hash).ok();
             let activate_cancel = tokio_util::sync::CancellationToken::new();
+            let eff_poster = if poster.is_empty() {
+                parsed.poster.clone().unwrap_or_default()
+            } else {
+                poster.to_owned()
+            };
             let entry = ManagedEntry {
                 hash: hash.clone(),
                 id20,
@@ -1489,8 +1516,13 @@ impl TorrEngine {
                     title.to_owned()
                 },
                 name: parsed.display_name.clone().unwrap_or_default(),
-                category: category.to_owned(),
-                poster: poster.to_owned(),
+                category: if category.is_empty() {
+                    parsed.category.clone().unwrap_or_default()
+                } else {
+                    category.to_owned()
+                },
+                poster_lookup_started: !eff_poster.is_empty(),
+                poster: eff_poster,
                 data: data.to_owned(),
                 timestamp: now,
                 size: 0,
@@ -1509,7 +1541,6 @@ impl TorrEngine {
                 preload_cancel: None,
                 activate_cancel: Some(activate_cancel.clone()),
                 last_active: Arc::new(AtomicI64::new(now)),
-                poster_lookup_started: !poster.is_empty(),
                 waking: true,
                 cleanup_pending: 0,
                 removed: false,
@@ -2701,6 +2732,179 @@ impl TorrEngine {
         }
         .with_context(|| format!("file index {ts_file_id} not found in {key}"))?;
         Ok((mapped, entry.timestamp))
+    }
+
+    async fn wake_entry_ready(
+        &self,
+        key: &str,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<Arc<RwLock<ManagedEntry>>> {
+        let entry_arc = self
+            .inner
+            .torrents
+            .get(key)
+            .map(|e| Arc::clone(e.value()))
+            .with_context(|| format!("torrent {key} not found"))?;
+        let ready = {
+            let entry = entry_arc.read();
+            entry.handle.is_some() && !entry.file_map.is_empty()
+        };
+        if ready {
+            return Ok(entry_arc);
+        }
+        match tokio::time::timeout_at(deadline, self.wake_torrent(key)).await {
+            Ok(res) => {
+                let _ = res?;
+            }
+            Err(_) => bail!("timeout waiting for torrent {key} metadata"),
+        }
+        loop {
+            let info_notify = {
+                let mut entry = entry_arc.write();
+                if entry.removed {
+                    bail!("torrent {key} was removed");
+                }
+                if entry.file_map.is_empty()
+                    && let Some(handle) = entry.handle.clone()
+                {
+                    entry.sync_from_handle(&handle);
+                }
+                if entry.handle.is_some() && !entry.file_map.is_empty() {
+                    return Ok(Arc::clone(&entry_arc));
+                }
+                Arc::clone(&entry.info_notify)
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("timeout waiting for torrent {key} metadata");
+            }
+            let _ = tokio::time::timeout(
+                remaining.min(Duration::from_millis(250)),
+                info_notify.notified(),
+            )
+            .await;
+        }
+    }
+
+    pub async fn resolve_file_for_stream(
+        &self,
+        hash: &str,
+        ts_file_id: i32,
+    ) -> anyhow::Result<ResolvedFileForStream> {
+        let key = hash.to_ascii_lowercase();
+        let timeout_secs = self.inner.settings.read().torrent_disconnect_timeout.max(5) as u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let entry_arc = self.wake_entry_ready(&key, deadline).await?;
+        let session_generation = self.inner.session_generation.load(Ordering::Acquire);
+        let mut entry = entry_arc.write();
+        entry.last_active.store(unix_now(), Ordering::Release);
+        if entry.file_map.is_empty()
+            && let Some(handle) = entry.handle.clone()
+        {
+            entry.sync_from_handle(&handle);
+        }
+        let mapped = if entry.file_map.len() == 1 && ts_file_id <= 1 {
+            entry.file_map.first().cloned()
+        } else {
+            entry
+                .file_map
+                .iter()
+                .find(|f| f.ts_id == ts_file_id)
+                .cloned()
+        }
+        .with_context(|| format!("file index {ts_file_id} not found in {key}"))?;
+        Ok(ResolvedFileForStream {
+            file: mapped,
+            timestamp: entry.timestamp,
+            entry_generation: entry.generation,
+            session_generation,
+        })
+    }
+
+    pub async fn resolve_stream_file_id(
+        &self,
+        hash: &str,
+        index_str: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<i32> {
+        let key = hash.to_ascii_lowercase();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let entry_arc = self.wake_entry_ready(&key, deadline).await?;
+        let entry = entry_arc.read();
+        if entry.file_map.len() == 1 {
+            Ok(entry.file_map[0].ts_id)
+        } else {
+            Ok(index_str.parse::<i32>().unwrap_or(-1))
+        }
+    }
+
+    pub async fn open_stream_resolved(
+        &self,
+        hash: &str,
+        resolved: &ResolvedFileForStream,
+        start_pos: u64,
+        explicit_end: Option<u64>,
+    ) -> anyhow::Result<FileStream> {
+        let key = hash.to_ascii_lowercase();
+        let handle_opt = self
+            .inner
+            .torrents
+            .get(&key)
+            .map(|e| Arc::clone(e.value()))
+            .and_then(|entry_arc| {
+                let mut entry = entry_arc.write();
+                if entry.removed
+                    || entry.generation != resolved.entry_generation
+                    || self.inner.session_generation.load(Ordering::Acquire)
+                        != resolved.session_generation
+                {
+                    return None;
+                }
+                let handle = entry.handle.clone()?;
+                entry.last_active.store(unix_now(), Ordering::Release);
+                let is_bounded_probe = explicit_end
+                    .is_some_and(|end| end >= start_pos && end - start_pos < 2 * 1024 * 1024);
+                if !is_bounded_probe {
+                    entry.cancel_preload();
+                }
+                if entry.file_map.is_empty() {
+                    entry.sync_from_handle(&handle);
+                }
+                Some(handle)
+            });
+
+        let Some(handle) = handle_opt else {
+            let (stream, _, _) = self
+                .open_stream_range(hash, resolved.file.ts_id, start_pos, explicit_end)
+                .await?;
+            return Ok(stream);
+        };
+
+        let (cache_size, readahead, allow_dirty) = {
+            let sets = self.inner.settings.read();
+            (
+                sets.cache_size,
+                sets.reader_read_a_head.clamp(5, 100),
+                sets.responsive_mode,
+            )
+        };
+        let full_lookahead = scaled_cache_pct(cache_size, readahead);
+        let lookahead = match explicit_end {
+            Some(end) if end >= start_pos => {
+                let span = end.saturating_sub(start_pos).saturating_add(1);
+                span.max(2 * 1024 * 1024u64).min(full_lookahead)
+            }
+            _ => full_lookahead,
+        };
+        handle
+            .stream_with_options(
+                resolved.file.rqbit_id,
+                start_pos,
+                lookahead,
+                None,
+                allow_dirty,
+            )
+            .await
     }
 
     /// Opens a lookahead stream and returns `(stream, mapped_file, torrent_timestamp)`.
@@ -4059,11 +4263,125 @@ fn disk_torrent_dir(config: &AppConfig, sets: &BTSets, hash: &str) -> Option<Pat
     resolve_save_root(config, sets).map(|root| root.join(hash.to_ascii_lowercase()))
 }
 
-/// Parses a bare 40-char infohash, `magnet:` URI, or HTTP(S) URL into normalized fields.
+fn decode_base62(input: &str) -> anyhow::Result<Vec<u8>> {
+    let mut out = vec![0u8];
+    for b in input.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'A'..=b'Z' => (b - b'A' + 10) as u32,
+            b'a'..=b'z' => (b - b'a' + 36) as u32,
+            _ => bail!("invalid base62 character in torrs:// link"),
+        };
+        let mut carry = digit;
+        for byte in out.iter_mut().rev() {
+            let val = (*byte as u32) * 62 + carry;
+            *byte = (val & 0xff) as u8;
+            carry = val >> 8;
+        }
+        while carry > 0 {
+            out.insert(0, (carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let first_nz = out
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(out.len().saturating_sub(1));
+    Ok(out.split_off(first_nz))
+}
+
+fn decode_torrshash(raw: &str) -> anyhow::Result<ParsedLink> {
+    const MAX_TORRSHASH_TOKEN_LEN: usize = 16 * 1024;
+    const MAX_TORRSHASH_INFLATED_LEN: usize = 64 * 1024;
+
+    let trimmed = raw.trim();
+    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("torrs://") {
+        trimmed[8..].trim()
+    } else {
+        bail!("not a torrs:// link");
+    };
+    if rest.is_empty() {
+        bail!("torrs:// token is empty");
+    }
+    if rest.len() > MAX_TORRSHASH_TOKEN_LEN {
+        bail!("torrs:// token exceeds maximum length");
+    }
+    let compressed = decode_base62(rest)?;
+    let data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+        &compressed,
+        MAX_TORRSHASH_INFLATED_LEN,
+    )
+    .map_err(|err| anyhow::anyhow!("failed to inflate torrs:// payload: {err:?}"))?;
+
+    if data.len() < 20 {
+        bail!("torrs:// payload too short for infohash");
+    }
+    let hash = hex::encode(&data[..20]);
+    let mut pos = 20usize;
+    let mut display_name: Option<String> = None;
+    let mut poster: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut trackers: Vec<String> = Vec::new();
+    let mut seen_trackers = HashMap::<String, ()>::new();
+
+    while pos < data.len() {
+        let tag = data[pos];
+        pos += 1;
+        if tag == 4 {
+            // TagSize: i64 little-endian
+            if pos + 8 > data.len() {
+                bail!("truncated torrs:// TagSize field");
+            }
+            pos += 8;
+            continue;
+        }
+        if pos + 2 > data.len() {
+            bail!("truncated torrs:// TLV length");
+        }
+        let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len > data.len() {
+            bail!("truncated torrs:// TLV value");
+        }
+        let s = String::from_utf8_lossy(&data[pos..pos + len]).into_owned();
+        pos += len;
+        match tag {
+            0 if display_name.is_none() && !s.is_empty() => {
+                display_name = Some(s);
+            }
+            1 if poster.is_none() && !s.is_empty() => {
+                poster = Some(s);
+            }
+            2 if !s.is_empty() && seen_trackers.insert(s.clone(), ()).is_none() => {
+                trackers.push(s);
+            }
+            3 if category.is_none() && !s.is_empty() => {
+                category = Some(s);
+            }
+            _ => {}
+        }
+    }
+
+    let normalized_url = build_magnet_uri(&hash, &trackers);
+    Ok(ParsedLink {
+        hash: Some(hash),
+        normalized_url,
+        display_name,
+        poster,
+        category,
+        trackers,
+    })
+}
+
+/// Parses a bare 40-char infohash, `torrs://` link, `magnet:` URI, or HTTP(S) URL into normalized fields.
 pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("torrent link is empty");
+    }
+
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("torrs://") {
+        return decode_torrshash(trimmed);
     }
 
     if is_hex_hash(trimmed) {
@@ -4072,6 +4390,8 @@ pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
             hash: Some(lower.clone()),
             normalized_url: format!("magnet:?xt=urn:btih:{lower}"),
             display_name: None,
+            poster: None,
+            category: None,
             trackers: Vec::new(),
         });
     }
@@ -4119,6 +4439,8 @@ pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
             hash,
             normalized_url: trimmed.to_owned(),
             display_name,
+            poster: None,
+            category: None,
             trackers,
         });
     }
@@ -4127,6 +4449,8 @@ pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
         hash: None,
         normalized_url: trimmed.to_owned(),
         display_name: None,
+        poster: None,
+        category: None,
         trackers: Vec::new(),
     })
 }
@@ -8071,6 +8395,157 @@ mod tests {
             .expect("record exists");
         assert_eq!(stored.size, piece_len as i64);
         assert!(!stored.info_bytes.is_empty());
+        engine.stop().await;
+    }
+
+    #[test]
+    fn torrshash_decodes_go_zlib_base62_with_tagsize_and_unknown_tlv() {
+        fn encode_base62(bytes: &[u8]) -> String {
+            const ALPHABET: &[u8; 62] =
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            let mut num = bytes.to_vec();
+            let mut out = Vec::new();
+            while num.iter().any(|&b| b != 0) {
+                let mut rem = 0u32;
+                for b in &mut num {
+                    let cur = (rem << 8) | (*b as u32);
+                    *b = (cur / 62) as u8;
+                    rem = cur % 62;
+                }
+                out.push(ALPHABET[rem as usize]);
+            }
+            if out.is_empty() {
+                return "0".to_owned();
+            }
+            out.reverse();
+            String::from_utf8(out).unwrap()
+        }
+        fn push_tlv(buf: &mut Vec<u8>, tag: u8, val: &str) {
+            buf.push(tag);
+            buf.extend_from_slice(&(val.len() as u16).to_le_bytes());
+            buf.extend_from_slice(val.as_bytes());
+        }
+
+        let infohash = [0xabu8; 20];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&infohash);
+        push_tlv(&mut payload, 0, "FirstTitle");
+        push_tlv(&mut payload, 0, "SecondTitleIgnored");
+        push_tlv(&mut payload, 1, "https://example.com/poster.jpg");
+        push_tlv(&mut payload, 2, "udp://tracker1.example:6969/announce");
+        push_tlv(&mut payload, 2, "http://tracker2.example/announce");
+        push_tlv(&mut payload, 3, "movie");
+        payload.push(4); // TagSize
+        payload.extend_from_slice(&42_000_000i64.to_le_bytes());
+        push_tlv(&mut payload, 99, "unknown-future-tag");
+
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&payload, 6);
+        let link = format!("torrs://{}", encode_base62(&compressed));
+        let parsed = parse_link(&link).expect("decode torrs://");
+        assert_eq!(
+            parsed.hash.as_deref(),
+            Some("abababababababababababababababababababab")
+        );
+        assert_eq!(parsed.display_name.as_deref(), Some("FirstTitle"));
+        assert_eq!(
+            parsed.poster.as_deref(),
+            Some("https://example.com/poster.jpg")
+        );
+        assert_eq!(parsed.category.as_deref(), Some("movie"));
+        assert_eq!(parsed.trackers.len(), 2);
+        assert!(
+            parsed
+                .normalized_url
+                .starts_with("magnet:?xt=urn:btih:abab")
+        );
+        assert!(parsed.normalized_url.contains("tr=udp"));
+
+        // Bare base62 (without torrs://) is NOT treated as torrs://.
+        assert!(
+            parse_link(&encode_base62(&compressed))
+                .unwrap()
+                .hash
+                .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_stream_resolved_warm_cancels_preload_and_falls_back_on_stale_gen() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), false)
+                .expect("engine");
+
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x55u8; piece_len];
+        let hash_bytes = Sha1::digest(&data);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name8:warm.bin12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&hash_bytes);
+        raw.extend_from_slice(b"ee");
+        let added = engine
+            .add_torrent_bytes(Bytes::from(raw), "Warm", "", "", "", false)
+            .await
+            .expect("add");
+        let hash = added.hash;
+
+        // Seed active preload generation and verify non-probe play cancels it.
+        let resolved = engine
+            .resolve_file_for_stream(&hash, 1)
+            .await
+            .expect("resolve");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        {
+            let entry_arc = engine.inner.torrents.get(&hash).unwrap().clone();
+            let mut e = entry_arc.write();
+            e.preload_cancel = Some(tx);
+            e.preload_size = 4096;
+        }
+        let s = engine
+            .open_stream_resolved(&hash, &resolved, 0, None)
+            .await
+            .expect("warm open_stream_resolved");
+        assert!(*rx.borrow(), "non-probe play must cancel active preload");
+        drop(s);
+
+        // Stale entry_generation falls back transparently to open_stream_range.
+        let mut stale = resolved;
+        stale.entry_generation = stale.entry_generation.wrapping_add(1);
+        let s2 = engine
+            .open_stream_resolved(&hash, &stale, 0, None)
+            .await
+            .expect("stale gen fallback");
+        drop(s2);
         engine.stop().await;
     }
 }

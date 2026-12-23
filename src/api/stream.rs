@@ -260,6 +260,22 @@ pub async fn handle_stream(
         tracing::warn!(link = raw_link, error = %err, "invalid link in /stream");
         AppError::bad_request(err.to_string())
     })?;
+    let eff_title = if query.title.is_empty() {
+        parsed.display_name.as_deref().unwrap_or("")
+    } else {
+        query.title.as_str()
+    };
+    let eff_poster = if query.poster.is_empty() {
+        parsed.poster.as_deref().unwrap_or("")
+    } else {
+        query.poster.as_str()
+    };
+    let eff_category = if query.category.is_empty() {
+        parsed.category.as_deref().unwrap_or("")
+    } else {
+        query.category.as_str()
+    };
+
     let hash = if let Some(h) = parsed.hash {
         h
     } else if not_auth {
@@ -269,9 +285,9 @@ pub async fn handle_stream(
             .engine
             .add_torrent(
                 &parsed.normalized_url,
-                &query.title,
-                &query.poster,
-                &query.category,
+                eff_title,
+                eff_poster,
+                eff_category,
                 "",
                 has_save,
             )
@@ -292,9 +308,9 @@ pub async fn handle_stream(
             .engine
             .add_torrent(
                 &parsed.normalized_url,
-                &query.title,
-                &query.poster,
-                &query.category,
+                eff_title,
+                eff_poster,
+                eff_category,
                 "",
                 has_save,
             )
@@ -310,6 +326,22 @@ pub async fn handle_stream(
     }
 
     let timeout_secs = state.settings.read().torrent_disconnect_timeout.max(5) as u64;
+    if has_play && !has_stat && !has_m3u {
+        if has_save && !not_auth && !state.config.read_only {
+            let _ = state.engine.save_torrent_to_db(&hash);
+        }
+        let file_id = state
+            .engine
+            .resolve_stream_file_id(&hash, &query.index, Duration::from_secs(timeout_secs))
+            .await
+            .map_err(|err| map_stream_engine_error("resolve_stream_file_id", &hash, err))?;
+        if file_id == -1 {
+            tracing::warn!(hash = %hash, index = %query.index, "invalid file index in /stream");
+            return Err(AppError::bad_request("\"index\" is empty or wrong"));
+        }
+        return stream_torrent_file(&state, method, &req_headers, &hash, file_id).await;
+    }
+
     let status = state
         .engine
         .wait_for_info(&hash, Duration::from_secs(timeout_secs))
@@ -385,11 +417,13 @@ async fn stream_torrent_file(
     hash: &str,
     file_id: i32,
 ) -> Result<Response, AppError> {
-    let (mapped, timestamp) = state
+    let resolved = state
         .engine
-        .resolve_file_metadata(hash, file_id)
+        .resolve_file_for_stream(hash, file_id)
         .await
-        .map_err(|err| map_stream_engine_error("resolve_file_metadata", hash, err))?;
+        .map_err(|err| map_stream_engine_error("resolve_file_for_stream", hash, err))?;
+    let mapped = &resolved.file;
+    let timestamp = resolved.timestamp;
 
     let total_len = mapped.length.max(0) as u64;
     if state.config.max_size > 0 && total_len > state.config.max_size {
@@ -402,6 +436,33 @@ async fn stream_torrent_file(
     let etag_hex = hex::encode(format!("{hash}/{}", mapped.path).as_bytes());
     let etag_str = format!("\"{etag_hex}\"");
     let last_modified_str = (timestamp > 0).then(|| format_http_date(timestamp));
+
+    if let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && crate::api::playlist::etag_matches(inm, &etag_str)
+    {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        h.insert(
+            header::SERVER,
+            HeaderValue::from_static("TorrServer (Portable SDK for UPnP devices)"),
+        );
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(
+            HeaderName::from_static("transfermode.dlna.org"),
+            HeaderValue::from_static("Streaming"),
+        );
+        if let Ok(etag_val) = HeaderValue::from_str(&etag_str) {
+            h.insert(header::ETAG, etag_val);
+        }
+        if let Some(ref lm_str) = last_modified_str
+            && let Ok(lm_val) = HeaderValue::from_str(lm_str)
+        {
+            h.insert(header::LAST_MODIFIED, lm_val);
+        }
+        return Ok((StatusCode::NOT_MODIFIED, h).into_response());
+    }
 
     let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let range_allowed = if_range_matches(
@@ -500,45 +561,21 @@ async fn stream_torrent_file(
         return Ok((status_code, out_headers).into_response());
     }
 
-    // Mark file viewed once via insert-only blocking task (never blocks async executor or overwrites timecode).
-    if !state.config.read_only && !state.is_file_viewed(hash, mapped.ts_id) {
-        let db = state.db.clone();
-        let hash_owned = hash.to_owned();
-        let ts_id = mapped.ts_id;
-        match tokio::task::spawn_blocking(move || {
-            let inserted = db.set_viewed_if_absent(&hash_owned, ts_id, 0.0, false)?;
-            let existing = if inserted {
-                None
-            } else {
-                db.list_viewed(&hash_owned)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|v| v.file_index == ts_id))
-            };
-            Ok::<_, anyhow::Error>((inserted, existing))
-        })
-        .await
-        {
-            Ok(Ok((true, _))) => {
-                state.set_viewed_cached_if_absent(hash, mapped.ts_id, 0.0, false);
-            }
-            Ok(Ok((false, Some(v)))) => {
-                state.set_viewed_cached_if_absent(hash, mapped.ts_id, v.timecode, true);
-            }
-            Ok(Ok((false, None))) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "failed to persist viewed flag");
-            }
-            Err(err) => {
-                tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "viewed persistence task panicked");
-            }
-        }
+    // Mark file viewed once via serialized insert-only task (never blocks async executor or overwrites timecode).
+    if !state.config.read_only
+        && !state.is_file_viewed(hash, mapped.ts_id)
+        && let Err(err) = state
+            .persist_viewed_if_absent(hash.to_owned(), mapped.ts_id)
+            .await
+    {
+        tracing::warn!(hash, file_id = mapped.ts_id, error = %err, "failed to persist viewed flag");
     }
 
-    let (stream, _, _) = state
+    let stream = state
         .engine
-        .open_stream_range(hash, file_id, start, explicit_end)
+        .open_stream_resolved(hash, &resolved, start, explicit_end)
         .await
-        .map_err(|err| map_stream_engine_error("open_stream_range", hash, err))?;
+        .map_err(|err| map_stream_engine_error("open_stream_resolved", hash, err))?;
 
     let guarded = GuardedTakeReader {
         inner: stream.take(content_len),
@@ -749,6 +786,7 @@ mod tests {
             settings,
             waf,
             viewed_cache,
+            viewed_write_lock: Arc::new(parking_lot::Mutex::new(())),
             poster_rate_limit: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             auth: Arc::new(RwLock::new(auth)),
             auth_rate_limit: crate::auth::AuthRateLimiter::default(),
@@ -1251,6 +1289,92 @@ mod tests {
             format_http_date(1_700_000_000),
             "Tue, 14 Nov 2023 22:13:20 GMT"
         );
+
+        state.engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_if_none_match_returns_304_without_viewed_write_or_stream_open() {
+        use sha1::{Digest, Sha1};
+
+        let dir = TempDir::new().expect("temp dir");
+        let (state, _rx) = AppState::initialize(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        })
+        .expect("state");
+
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x42u8; piece_len];
+        let digest = Sha1::digest(&data);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name9:movie.mkv12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&digest);
+        raw.extend_from_slice(b"ee");
+        let added = state
+            .engine
+            .add_torrent_bytes(bytes::Bytes::from(raw), "Movie", "", "", "", false)
+            .await
+            .expect("add torrent");
+        let hash = added.hash;
+        let expected_etag = format!(
+            "\"{}\"",
+            hex::encode(format!("{hash}/movie.mkv").as_bytes())
+        );
+
+        // Strong ETag match -> 304
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, expected_etag.parse().unwrap());
+        let resp = stream_torrent_file(&state, Method::GET, &h, &hash, 1)
+            .await
+            .expect("strong 304");
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert!(state.list_viewed_cached(&hash).is_empty());
+
+        // Weak ETag + Range header -> still 304
+        let mut h_weak = HeaderMap::new();
+        h_weak.insert(
+            header::IF_NONE_MATCH,
+            format!("W/{expected_etag}").parse().unwrap(),
+        );
+        h_weak.insert(header::RANGE, "bytes=0-10".parse().unwrap());
+        let resp_weak = stream_torrent_file(&state, Method::GET, &h_weak, &hash, 1)
+            .await
+            .expect("weak 304");
+        assert_eq!(resp_weak.status(), StatusCode::NOT_MODIFIED);
+        assert!(state.list_viewed_cached(&hash).is_empty());
+
+        // Stale ETag -> HEAD 200 (not 304)
+        let mut h_stale = HeaderMap::new();
+        h_stale.insert(header::IF_NONE_MATCH, "\"stale\"".parse().unwrap());
+        let resp_stale = stream_torrent_file(&state, Method::HEAD, &h_stale, &hash, 1)
+            .await
+            .expect("stale HEAD");
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+        assert!(state.list_viewed_cached(&hash).is_empty());
 
         state.engine.stop().await;
     }

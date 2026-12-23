@@ -189,6 +189,7 @@ pub struct AppState {
     pub settings: Arc<RwLock<BTSets>>,
     pub waf: Arc<RwLock<CompiledWaf>>,
     pub viewed_cache: Arc<RwLock<ViewedCacheMap>>,
+    pub viewed_write_lock: Arc<Mutex<()>>,
     pub poster_rate_limit: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
     pub auth: Arc<RwLock<AuthStore>>,
     pub auth_rate_limit: AuthRateLimiter,
@@ -263,6 +264,7 @@ impl AppState {
                 settings,
                 waf,
                 viewed_cache,
+                viewed_write_lock: Arc::new(Mutex::new(())),
                 poster_rate_limit: Arc::new(Mutex::new(HashMap::new())),
                 auth,
                 auth_rate_limit: AuthRateLimiter::default(),
@@ -394,9 +396,83 @@ impl AppState {
     }
 
     pub fn reload_viewed_cache(&self) -> anyhow::Result<()> {
+        let _guard = self.viewed_write_lock.lock();
         let rebuilt = Self::build_viewed_cache_from_db(&self.db)?;
         *self.viewed_cache.write() = rebuilt;
         Ok(())
+    }
+
+    pub async fn persist_viewed_set(
+        &self,
+        hash: String,
+        file_index: i32,
+        timecode: f64,
+        track_timecode: bool,
+    ) -> anyhow::Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _guard = state.viewed_write_lock.lock();
+                state
+                    .db
+                    .set_viewed(&hash, file_index, timecode, track_timecode)?;
+                state.set_viewed_cached(&hash, file_index, timecode, track_timecode);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?
+        })
+        .await?
+    }
+
+    pub async fn persist_viewed_remove(&self, hash: String, file_index: i32) -> anyhow::Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _guard = state.viewed_write_lock.lock();
+                state.db.remove_viewed(&hash, file_index)?;
+                state.remove_viewed_cached(&hash, file_index);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?
+        })
+        .await?
+    }
+
+    pub async fn persist_viewed_if_absent(
+        &self,
+        hash: String,
+        file_index: i32,
+    ) -> anyhow::Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _guard = state.viewed_write_lock.lock();
+                let inserted = state
+                    .db
+                    .set_viewed_if_absent(&hash, file_index, 0.0, false)?;
+                if inserted {
+                    state.set_viewed_cached_if_absent(&hash, file_index, 0.0, false);
+                } else if let Some(v) = state
+                    .db
+                    .list_viewed(&hash)?
+                    .into_iter()
+                    .find(|v| v.file_index == file_index)
+                {
+                    state.set_viewed_cached_if_absent(&hash, file_index, v.timecode, true);
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?
+        })
+        .await?
+    }
+
+    pub async fn reload_viewed_cache_async(&self) -> anyhow::Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || state.reload_viewed_cache()).await?
+        })
+        .await?
     }
 }
 

@@ -282,7 +282,7 @@ async fn handle_update_apply(
 struct SettingsReq {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     action: String,
-    sets: Option<BTSets>,
+    sets: Option<serde_json::Value>,
 }
 
 async fn apply_settings_atomic(state: AppState, normalized: BTSets) -> Result<(), AppError> {
@@ -358,11 +358,15 @@ async fn handle_settings(
             }
             // Intentional Go contract (reference_torrserver/server/web/api/settings.go:48-55 & btsets.go:141):
             // "set" replaces the stored BTSets struct with incoming JSON defaults-applied fields, not a field-level patch.
-            let incoming = req.sets.ok_or_else(|| {
+            let mut sets_val = req.sets.ok_or_else(|| {
                 tracing::warn!("/settings set missing sets payload");
                 AppError::bad_request("sets is empty")
             })?;
-            let mut normalized = incoming;
+            crate::models::canonicalize_btsets_json(&mut sets_val);
+            let mut normalized: BTSets = serde_json::from_value(sets_val).map_err(|err| {
+                tracing::warn!(error = %err, "invalid BTSets payload in /settings set");
+                AppError::bad_request(format!("invalid settings JSON: {err}"))
+            })?;
             normalized.normalize();
             tokio::spawn(async move { apply_settings_atomic(state, normalized).await })
                 .await
@@ -417,16 +421,10 @@ async fn handle_viewed(
                 return Err(AppError::forbidden("read-only DB mode"));
             }
             let track_timecode = state.settings.read().track_timecode;
-            let db = state.db.clone();
-            let hash = req.hash.clone();
-            let file_index = req.file_index;
-            let timecode = req.timecode;
-            tokio::task::spawn_blocking(move || {
-                db.set_viewed(&hash, file_index, timecode, track_timecode)
-            })
-            .await
-            .map_err(|err| AppError::internal(format!("viewed set task failed: {err}")))??;
-            state.set_viewed_cached(&req.hash, req.file_index, req.timecode, track_timecode);
+            state
+                .persist_viewed_set(req.hash, req.file_index, req.timecode, track_timecode)
+                .await
+                .map_err(|err| AppError::internal(format!("viewed set failed: {err}")))?;
             Ok(StatusCode::OK.into_response())
         }
         "rem" => {
@@ -436,13 +434,10 @@ async fn handle_viewed(
             if state.config.read_only {
                 return Err(AppError::forbidden("read-only DB mode"));
             }
-            let db = state.db.clone();
-            let hash = req.hash.clone();
-            let file_index = req.file_index;
-            tokio::task::spawn_blocking(move || db.remove_viewed(&hash, file_index))
+            state
+                .persist_viewed_remove(req.hash, req.file_index)
                 .await
-                .map_err(|err| AppError::internal(format!("viewed rem task failed: {err}")))??;
-            state.remove_viewed_cached(&req.hash, req.file_index);
+                .map_err(|err| AppError::internal(format!("viewed rem failed: {err}")))?;
             Ok(StatusCode::OK.into_response())
         }
         "list" => {
@@ -566,64 +561,91 @@ async fn handle_db_import(
         tracing::warn!("/db/import rejected: missing config.db file");
         AppError::bad_request("missing config.db file")
     })?;
-    let _op_guard = state.settings_op_lock.lock().await;
-    let prev_tls = {
-        let cur = state.settings.read();
-        (cur.ssl_port, cur.ssl_cert.clone(), cur.ssl_key.clone())
-    };
-    let db = state.db.clone();
-    let stats = tokio::task::spawn_blocking(move || db.import_bbolt_bytes(&raw_bytes))
-        .await
-        .map_err(|err| AppError::internal(format!("import task failed: {err}")))?
-        .map_err(|err| {
-            tracing::warn!(error = %err, "failed to import config.db");
-            AppError::bad_request(format!("failed to import config.db: {err}"))
-        })?;
+    let state_task = state.clone();
+    let stats = tokio::spawn(async move {
+        let _op_guard = state_task.settings_op_lock.lock().await;
+        let prev_tls = {
+            let cur = state_task.settings.read();
+            (cur.ssl_port, cur.ssl_cert.clone(), cur.ssl_key.clone())
+        };
+        let db = state_task.db.clone();
+        let stats = tokio::task::spawn_blocking(move || db.import_bbolt_bytes(&raw_bytes))
+            .await
+            .map_err(|err| AppError::internal(format!("import task failed: {err}")))?
+            .map_err(|err| {
+                tracing::warn!(error = %err, "failed to import config.db");
+                AppError::bad_request(format!("failed to import config.db: {err}"))
+            })?;
 
-    if stats.imported_settings
-        && let Ok(mut reloaded) = state.db.load_btsets()
-    {
-        if state.tls.is_ssl_only() && reloaded.ssl_port <= 0 {
-            tracing::warn!(
-                imported_ssl_port = reloaded.ssl_port,
-                restored_ssl_port = prev_tls.0,
-                "imported config.db has SslPort <= 0 under --ssl-only; preserving active TLS config"
-            );
-            reloaded.ssl_port = prev_tls.0;
-            reloaded.ssl_cert = prev_tls.1;
-            reloaded.ssl_key = prev_tls.2;
-            let db = state.db.clone();
-            let to_save = reloaded.clone();
-            match tokio::task::spawn_blocking(move || db.save_btsets(&to_save)).await {
-                Ok(Ok(saved)) => reloaded = saved,
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "failed to persist preserved TLS settings after db import");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "settings save task failed after db import");
-                }
+        if stats.imported_settings {
+            let db = state_task.db.clone();
+            let mut reloaded = tokio::task::spawn_blocking(move || db.load_btsets())
+                .await
+                .map_err(|err| AppError::internal(format!("load_btsets task failed: {err}")))?
+                .map_err(|err| {
+                    AppError::internal(format!("failed to reload imported settings: {err}"))
+                })?;
+            if state_task.tls.is_ssl_only() && reloaded.ssl_port <= 0 {
+                tracing::warn!(
+                    imported_ssl_port = reloaded.ssl_port,
+                    restored_ssl_port = prev_tls.0,
+                    "imported config.db has SslPort <= 0 under --ssl-only; preserving active TLS config"
+                );
+                reloaded.ssl_port = prev_tls.0;
+                reloaded.ssl_cert = prev_tls.1;
+                reloaded.ssl_key = prev_tls.2;
+                let db = state_task.db.clone();
+                let to_save = reloaded.clone();
+                reloaded = tokio::task::spawn_blocking(move || db.save_btsets(&to_save))
+                    .await
+                    .map_err(|err| AppError::internal(format!("save_btsets task failed: {err}")))?
+                    .map_err(|err| {
+                        AppError::internal(format!("failed to persist preserved TLS settings: {err}"))
+                    })?;
             }
+            *state_task.settings.write() = reloaded.clone();
+            state_task
+                .engine
+                .reconfigure(&reloaded)
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("failed to reconfigure engine after import: {err}"))
+                })?;
+            state_task
+                .tls
+                .apply_settings(&reloaded)
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("failed to apply TLS settings after import: {err}"))
+                })?;
         }
-        *state.settings.write() = reloaded.clone();
-        if let Err(err) = state.engine.reconfigure(&reloaded).await {
-            tracing::warn!(error = %err, "failed to hot-reconfigure engine after db import");
+        if stats.imported_torrents > 0 {
+            let engine = state_task.engine.clone();
+            tokio::task::spawn_blocking(move || engine.sync_imported_torrents_from_db())
+                .await
+                .map_err(|err| AppError::internal(format!("sync torrents task failed: {err}")))?
+                .map_err(|err| {
+                    AppError::internal(format!("failed to sync imported torrents: {err}"))
+                })?;
         }
-        if let Err(err) = state.tls.apply_settings(&reloaded).await {
-            tracing::warn!(error = %err, "failed to apply imported TLS settings after db import");
+        if stats.imported_viewed > 0 {
+            state_task
+                .reload_viewed_cache_async()
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("failed to reload viewed cache: {err}"))
+                })?;
         }
-    }
-    if stats.imported_torrents > 0 {
-        let _ = state.engine.sync_imported_torrents_from_db();
-    }
-    if stats.imported_viewed > 0 {
-        let _ = state.reload_viewed_cache();
-    }
-    tracing::info!(
-        imported_settings = stats.imported_settings,
-        imported_torrents = stats.imported_torrents,
-        imported_viewed = stats.imported_viewed,
-        "completed config.db import"
-    );
+        tracing::info!(
+            imported_settings = stats.imported_settings,
+            imported_torrents = stats.imported_torrents,
+            imported_viewed = stats.imported_viewed,
+            "completed config.db import"
+        );
+        Ok::<_, AppError>(stats)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("db import task failed: {err}")))??;
 
     Ok(Json(stats))
 }
@@ -3313,6 +3335,181 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         assert!(state.tls.status().active);
 
         state.tls.shutdown().await;
+        state.engine.stop().await;
+    }
+
+    fn wave_b2_test_config(data_dir: &std::path::Path) -> AppConfig {
+        AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: data_dir.to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_set_canonicalizes_case_insensitive_nested_keys_with_exact_precedence() {
+        let dir = TempDir::new().expect("temp dir");
+        let (state, _rx) = AppState::initialize(wave_b2_test_config(dir.path())).expect("state");
+        let app = build_router(state.clone());
+
+        use tower::ServiceExt;
+        // Case-insensitive nested keys: `cachesize` and `tmdbsettings.apikey`
+        let body = serde_json::json!({
+            "action": "set",
+            "sets": {
+                "cachesize": 134_217_728i64,
+                "tmdbsettings": {
+                    "apikey": "lower-key"
+                }
+            }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.settings.read().cache_size, 134_217_728);
+        assert_eq!(state.settings.read().tmdb_settings.api_key, "lower-key");
+
+        // Exact-case `CacheSize` wins over `cachesize`.
+        let body2 = serde_json::json!({
+            "action": "set",
+            "sets": {
+                "cachesize": 67_108_864i64,
+                "CacheSize": 201_326_592i64
+            }
+        });
+        let resp2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body2.to_string()))
+                    .expect("req2"),
+            )
+            .await
+            .expect("oneshot2");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(state.settings.read().cache_size, 201_326_592);
+        state.engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_viewed_set_keeps_cache_matching_redb() {
+        let dir = TempDir::new().expect("temp dir");
+        let (state, _rx) = AppState::initialize(wave_b2_test_config(dir.path())).expect("state");
+        {
+            let mut s = state.settings.write();
+            s.track_timecode = true;
+        }
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let s1 = state.clone();
+        let s2 = state.clone();
+        let h1 = hash.clone();
+        let h2 = hash.clone();
+        let t1 = tokio::spawn(async move {
+            s1.persist_viewed_set(h1, 1, 30.0, true).await.expect("v1");
+        });
+        let t2 = tokio::spawn(async move {
+            s2.persist_viewed_set(h2, 1, 90.0, true).await.expect("v2");
+        });
+        let _ = tokio::join!(t1, t2);
+
+        let db_items = state.db.list_viewed(&hash).expect("list_viewed db");
+        let cache_items = state.list_viewed_cached(&hash);
+        assert_eq!(db_items.len(), 1);
+        assert_eq!(cache_items.len(), 1);
+        assert!(
+            (db_items[0].timecode - cache_items[0].timecode).abs() < f64::EPSILON,
+            "cache timecode {} must match redb timecode {}",
+            cache_items[0].timecode,
+            db_items[0].timecode
+        );
+        state.engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_db_import_mid_flight_still_syncs_state() {
+        let dir = TempDir::new().expect("temp dir");
+        let (state, _rx) = AppState::initialize(wave_b2_test_config(dir.path())).expect("state");
+        let app = build_router(state.clone());
+
+        let imported_sets = BTSets {
+            cache_size: 128 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        let settings_json = serde_json::to_vec(&imported_sets).expect("settings json");
+        let bbolt_bytes = build_synthetic_bbolt_settings_db(&settings_json);
+
+        let boundary = "----TorrServerCancelImport";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"config.db\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bbolt_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        // Hold settings_op_lock so the import future is pending when we cancel the caller.
+        let lock_guard = state.settings_op_lock.lock().await;
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/db/import")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .expect("build request");
+        let import_fut = app.oneshot(req);
+        let timed_out = tokio::time::timeout(Duration::from_millis(40), import_fut).await;
+        assert!(
+            timed_out.is_err(),
+            "caller should cancel while lock is held"
+        );
+        drop(lock_guard);
+
+        // The owned background task must still complete and sync live state with redb.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if state.settings.read().cache_size == 128 * 1024 * 1024 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.settings.read().cache_size, 128 * 1024 * 1024);
+        assert_eq!(
+            state.db.load_btsets().expect("reloaded").cache_size,
+            128 * 1024 * 1024
+        );
         state.engine.stop().await;
     }
 }

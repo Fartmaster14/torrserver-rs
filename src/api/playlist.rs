@@ -64,7 +64,7 @@ fn sanitize_m3u_attr(raw: &str) -> String {
         .collect()
 }
 
-fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
+pub(crate) fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
     if_none_match.split(',').any(|raw| {
         let candidate = raw.trim();
         candidate == "*"
@@ -528,9 +528,16 @@ pub async fn handle_ffp(
 pub(crate) fn is_playable_media(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     const EXTS: &[&str] = &[
-        ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".webm", ".wmv", ".flv",
-        ".mpg", ".mpeg", ".vob", ".ogv", ".3gp", ".mp3", ".flac", ".aac", ".m4a", ".ogg", ".opus",
-        ".wav", ".wma", ".alac", ".ac3", ".dts", ".eac3",
+        // extVideo (37)
+        ".3g2", ".3gp", ".aaf", ".asf", ".avchd", ".avi", ".drc", ".dv", ".flv", ".iso", ".m2ts",
+        ".m2v", ".m4p", ".m4v", ".mkv", ".mng", ".mov", ".mp2", ".mp4", ".mpe", ".mpeg", ".mpg",
+        ".mpv", ".mts", ".mxf", ".nsv", ".ogv", ".qt", ".rm", ".rmvb", ".roq", ".svi", ".ts",
+        ".vob", ".webm", ".wmv", ".yuv",
+        // extAudio (31) + modern lossless/surround extensions
+        ".aac", ".ac3", ".aiff", ".ape", ".au", ".dff", ".dsf", ".flac", ".gsm", ".it", ".m3u",
+        ".m4a", ".mid", ".mod", ".mp3", ".mpa", ".mpga", ".oga", ".ogg", ".opus", ".pls", ".ra",
+        ".s3m", ".sid", ".spx", ".wav", ".weba", ".wma", ".wv", ".wvc", ".xm", ".eac3", ".dts",
+        ".alac",
     ];
     EXTS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -876,5 +883,76 @@ mod tests {
             .await
             .expect("1 MB HEAD");
         assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn go_extended_media_extensions_appear_in_m3u_with_original_ids() {
+        assert!(is_playable_media("disc/movie.iso"));
+        assert!(is_playable_media("album/track.ape"));
+        assert!(is_playable_media("video/sample.rmvb"));
+        assert!(is_playable_media("audio/song.dsf"));
+        assert!(!is_playable_media("subs/eng.srt"));
+
+        let status = TorrentStatus {
+            hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            name: "Mixed".to_owned(),
+            title: "Mixed".to_owned(),
+            category: String::new(),
+            poster: String::new(),
+            data: String::new(),
+            timestamp: 0,
+            torrs_hash: String::new(),
+            stat: TorrentStat::TorrentInDB,
+            stat_string: String::new(),
+            loaded_size: 0,
+            torrent_size: 0,
+            preloaded_bytes: 0,
+            preload_size: 0,
+            download_speed: 0.0,
+            upload_speed: 0.0,
+            total_peers: 0,
+            pending_peers: 0,
+            active_peers: 0,
+            connected_seeders: 0,
+            half_open_peers: 0,
+            bytes_written: 0,
+            bytes_written_data: 0,
+            bytes_read: 0,
+            bytes_read_data: 0,
+            bytes_read_useful_data: 0,
+            chunks_written: 0,
+            chunks_read: 0,
+            chunks_read_useful: 0,
+            chunks_read_wasted: 0,
+            pieces_dirtied_good: 0,
+            pieces_dirtied_bad: 0,
+            duration_seconds: 0.0,
+            bit_rate: String::new(),
+            file_stats: vec![
+                crate::models::TorrentFileStat {
+                    id: 1,
+                    path: "Mixed/readme.nfo".to_owned(),
+                    length: 100,
+                },
+                crate::models::TorrentFileStat {
+                    id: 2,
+                    path: "Mixed/disc.iso".to_owned(),
+                    length: 4096,
+                },
+                crate::models::TorrentFileStat {
+                    id: 3,
+                    path: "Mixed/track.ape".to_owned(),
+                    length: 2048,
+                },
+            ]
+            .into(),
+        };
+        let m3u = format_torrent_m3u_entries(&status, "http://127.0.0.1:8090", &[], false, None);
+        assert!(m3u.contains("index=2&play"), "missing .iso entry: {m3u}");
+        assert!(m3u.contains("index=3&play"), "missing .ape entry: {m3u}");
+        assert!(
+            !m3u.contains("index=1&play"),
+            "non-media .nfo must be skipped"
+        );
     }
 }
