@@ -279,7 +279,8 @@ impl ManagedEntry {
         self.preload_generation = self.preload_generation.wrapping_add(1);
         self.preload_file_id = None;
         self.preload_ranges.clear();
-        self.preloaded_bytes.store(0, Ordering::Release);
+        // Replace the Arc so superseded preload tasks can never overwrite the next generation's progress.
+        self.preloaded_bytes = Arc::new(AtomicI64::new(0));
         self.preload_size = 0;
     }
 
@@ -1169,11 +1170,17 @@ impl TorrEngine {
     }
 
     pub async fn ensure_session(&self) -> anyhow::Result<Arc<Session>> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            bail!("torrent engine is stopped");
+        }
         if let Some(sess) = self.inner.session.read().as_ref().cloned() {
             return Ok(sess);
         }
 
         let _guard = self.inner.session_init_lock.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            bail!("torrent engine is stopped");
+        }
         if let Some(sess) = self.inner.session.read().as_ref().cloned() {
             return Ok(sess);
         }
@@ -1187,6 +1194,10 @@ impl TorrEngine {
                 return Err(err);
             }
         };
+        if self.inner.stopped.load(Ordering::Acquire) {
+            sess.stop().await;
+            bail!("torrent engine is stopped");
+        }
         *self.inner.session.write() = Some(Arc::clone(&sess));
         *self.inner.applied_session_fp.write() = Some(fp);
         *self.inner.startup_error.write() = None;
@@ -2759,7 +2770,10 @@ impl TorrEngine {
             let read_res = tokio::select! {
                 biased;
                 _ = cancel_rx.wait_for(|v| *v) => return Err(false),
-                res = stream.read(&mut buf[..max_chunk]) => res,
+                res = tokio::time::timeout(ctx.stall_timeout, stream.read(&mut buf[..max_chunk])) => match res {
+                    Ok(io_res) => io_res,
+                    Err(_) => return Err(true),
+                },
             };
             match read_res {
                 Ok(0) => break,
@@ -2927,6 +2941,7 @@ impl TorrEngine {
                 rqbit_id: mapped.rqbit_id,
                 all_ranges: &ranges,
                 preload_atomic: &preload_atomic,
+                stall_timeout: Duration::from_secs(timeout_secs),
             };
 
             let lookahead_for = |span: u64| {
@@ -3027,8 +3042,7 @@ impl TorrEngine {
                         Ok(())
                     }
                 };
-                let (head_res, tail_res) = tokio::join!(head_fut, tail_fut);
-                if matches!(head_res, Err(true)) || matches!(tail_res, Err(true)) {
+                if let Err(true) = tokio::try_join!(head_fut, tail_fut) {
                     read_failed = true;
                 }
             }
@@ -3881,6 +3895,7 @@ struct PreloadSegmentCtx<'a> {
     rqbit_id: usize,
     all_ranges: &'a [(u64, u64)],
     preload_atomic: &'a Arc<AtomicI64>,
+    stall_timeout: Duration,
 }
 
 pub(crate) fn resolve_save_root(config: &AppConfig, sets: &BTSets) -> Option<PathBuf> {
@@ -7532,5 +7547,191 @@ mod tests {
             .peer_opts
             .expect("peer options");
         assert_eq!(peer_opts.keep_alive_interval, None);
+    }
+
+    #[test]
+    fn cancel_preload_replaces_atomic_so_superseded_task_cannot_overwrite() {
+        let mut entry = ManagedEntry::from_db_record(TorrentDBRecord {
+            hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            title: String::new(),
+            category: String::new(),
+            poster: String::new(),
+            data: String::new(),
+            timestamp: 0,
+            size: 0,
+            trackers: Vec::new(),
+            info_bytes: Bytes::new(),
+        });
+        let old_atomic = Arc::clone(&entry.preloaded_bytes);
+        entry.preload_size = 1024;
+        entry.cancel_preload();
+        let new_atomic = Arc::clone(&entry.preloaded_bytes);
+        assert!(
+            !Arc::ptr_eq(&old_atomic, &new_atomic),
+            "cancel_preload must swap in a fresh Arc<AtomicI64>"
+        );
+        // Superseded preload writes to its captured atomic; new generation must stay 0.
+        old_atomic.fetch_max(512, Ordering::AcqRel);
+        assert_eq!(entry.preloaded_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_preload_stream_hits_stall_timeout_and_try_join_drops_sibling() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let sets = Arc::new(RwLock::new(BTSets {
+            cache_size: 16 * 1024 * 1024,
+            ..BTSets::default()
+        }));
+        let engine = TorrEngine::new_with_mode(cfg, db, sets, false).expect("engine");
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x33u8; piece_len * 2];
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece_len) {
+            hashes.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut torrent_bytes = Vec::new();
+        torrent_bytes.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name9:stall.bin12:piece lengthi{piece_len}e6:pieces{}:",
+                data.len(),
+                hashes.len()
+            )
+            .as_bytes(),
+        );
+        torrent_bytes.extend_from_slice(&hashes);
+        torrent_bytes.extend_from_slice(b"ee");
+        let sess = engine.ensure_session().await.expect("session");
+        let added = sess
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add");
+        let handle = added.into_handle().expect("handle");
+        handle.wait_until_initialized().await.expect("init");
+
+        let tail_stream = handle
+            .clone()
+            .stream_with_bounds_at(
+                0,
+                piece_len as u64,
+                piece_len as u64,
+                Some(data.len() as u64),
+            )
+            .await
+            .expect("tail stream");
+        let head_stream = handle
+            .clone()
+            .stream_with_bounds_at(0, 0, piece_len as u64, Some(piece_len as u64))
+            .await
+            .expect("head stream");
+        let key = hex::encode(handle.info_hash().0);
+        let ranges = vec![
+            (0u64, piece_len as u64),
+            (piece_len as u64, data.len() as u64),
+        ];
+        let preload_atomic = Arc::new(AtomicI64::new(0));
+        let seg_ctx = PreloadSegmentCtx {
+            key: &key,
+            rqbit_id: 0,
+            all_ranges: &ranges,
+            preload_atomic: &preload_atomic,
+            stall_timeout: Duration::from_millis(120),
+        };
+        let total_read = AtomicU64::new(0);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let mut head_cancel = rx.clone();
+        let mut tail_cancel = rx.clone();
+        let head_fut = engine.drain_preload_stream(
+            head_stream,
+            piece_len as u64,
+            &seg_ctx,
+            &total_read,
+            &mut head_cancel,
+        );
+        let tail_fut = engine.drain_preload_stream(
+            tail_stream,
+            piece_len as u64,
+            &seg_ctx,
+            &total_read,
+            &mut tail_cancel,
+        );
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(head_fut, tail_fut)
+        })
+        .await
+        .expect("stall_timeout must fire promptly");
+        assert!(matches!(res, Err(true)));
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_session_after_stop_returns_err_and_never_publishes() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), false)
+                .expect("engine");
+        engine.stop().await;
+        assert!(engine.ensure_session().await.is_err());
+        assert!(engine.inner.session.read().is_none());
+
+        // Race against session_init_lock held while stopped.
+        let lock_guard = engine.inner.session_init_lock.lock().await;
+        let engine_clone = engine.clone();
+        let waiter = tokio::spawn(async move { engine_clone.ensure_session().await });
+        tokio::task::yield_now().await;
+        drop(lock_guard);
+        assert!(waiter.await.expect("join ok").is_err());
+        assert!(engine.inner.session.read().is_none());
     }
 }

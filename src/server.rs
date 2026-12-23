@@ -191,7 +191,7 @@ impl BoundEmbeddedServer {
             error!(error = %err, "failed to start embedded HTTPS/TLS listener");
         }
 
-        tokio::spawn(async move {
+        let mut engine_start_handle = tokio::spawn(async move {
             if let Err(err) = engine_for_start.start().await {
                 error!(error = %err, "failed to start embedded torrent engine");
             }
@@ -232,6 +232,13 @@ impl BoundEmbeddedServer {
             }
         };
         let engine_drain = async {
+            engine_start_handle.abort();
+            if tokio::time::timeout_at(drain_deadline, &mut engine_start_handle)
+                .await
+                .is_err()
+            {
+                info!("embedded engine start abort timeout elapsed");
+            }
             if tokio::time::timeout_at(drain_deadline, engine_for_shutdown.stop())
                 .await
                 .is_err()
@@ -346,7 +353,7 @@ pub async fn run_cli_server(
 
     cleanup_update_artifacts(config.exe_path.as_deref());
 
-    tokio::spawn(async move {
+    let mut engine_start_handle = tokio::spawn(async move {
         if let Err(err) = engine_for_start.start().await {
             error!(error = %err, "failed to start torrent engine");
         }
@@ -395,6 +402,13 @@ pub async fn run_cli_server(
         }
     }
 
+    engine_start_handle.abort();
+    if tokio::time::timeout_at(drain_deadline, &mut engine_start_handle)
+        .await
+        .is_err()
+    {
+        info!("engine start abort timeout elapsed");
+    }
     engine_for_shutdown.stop().await;
 
     Ok(action)

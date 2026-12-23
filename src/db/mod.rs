@@ -196,24 +196,36 @@ impl TorrDb {
     {
         let json_path = self.data_dir.join("settings.json");
         let removing_path = self.data_dir.join("settings.json.removing");
-        let staged_removing = if let Some(sets) = sets_opt
-            && !sets.store_settings_in_json
-        {
+        let (tmp_path_opt, staged_removing) = if let Some(sets) = sets_opt {
             match fs::remove_file(&removing_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
-            match fs::rename(&json_path, &removing_path) {
+            let tmp_path_opt = if sets.store_settings_in_json {
+                Some(self.prepare_settings_json_tmp_locked("BitTorr", serde_json::to_value(sets)?)?)
+            } else {
+                None
+            };
+            let staged_removing = match fs::rename(&json_path, &removing_path) {
                 Ok(()) => true,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err.into()),
-            }
+                Err(err) => {
+                    if let Some(ref tmp_path) = tmp_path_opt {
+                        let _ = fs::remove_file(tmp_path);
+                    }
+                    return Err(err.into());
+                }
+            };
+            (tmp_path_opt, staged_removing)
         } else {
-            false
+            (None, false)
         };
 
         if let Err(err) = commit_fn() {
+            if let Some(ref tmp_path) = tmp_path_opt {
+                let _ = fs::remove_file(tmp_path);
+            }
             if staged_removing && let Err(rb_err) = fs::rename(&removing_path, &json_path) {
                 tracing::error!(
                     error = %rb_err,
@@ -231,13 +243,36 @@ impl TorrDb {
 
         if let Some(sets) = sets_opt {
             if sets.store_settings_in_json {
-                self.write_settings_json_key_locked("BitTorr", serde_json::to_value(sets)?)?;
-            } else if staged_removing {
-                match fs::remove_file(&removing_path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
+                if let Some(ref tmp_path) = tmp_path_opt
+                    && let Err(err) = fs::rename(tmp_path, &json_path)
+                {
+                    tracing::error!(
+                        error = %err,
+                        tmp = %tmp_path.display(),
+                        dest = %json_path.display(),
+                        "failed to publish settings.json after redb commit; keeping committed redb authoritative"
+                    );
+                    return Ok(());
                 }
+                if staged_removing
+                    && let Err(err) = fs::remove_file(&removing_path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        error = %err,
+                        path = %removing_path.display(),
+                        "failed to remove staged settings.json.removing after commit"
+                    );
+                }
+            } else if staged_removing
+                && let Err(err) = fs::remove_file(&removing_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    error = %err,
+                    path = %removing_path.display(),
+                    "failed to remove staged settings.json.removing after commit"
+                );
             }
         }
         Ok(())
@@ -507,11 +542,12 @@ impl TorrDb {
         Ok(())
     }
 
-    fn write_settings_json_key_locked(
+    fn prepare_settings_json_tmp_locked(
         &self,
         key: &str,
         value: serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
         let path = self.data_dir.join("settings.json");
         let mut root = if path.exists() {
             let raw = fs::read(&path)?;
@@ -524,9 +560,10 @@ impl TorrDb {
 
         let pretty = serde_json::to_vec_pretty(&root)?;
         let tmp_path = self.data_dir.join("settings.json.tmp");
-        fs::write(&tmp_path, pretty)?;
-        fs::rename(&tmp_path, &path)?;
-        Ok(())
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(&pretty)?;
+        file.sync_all()?;
+        Ok(tmp_path)
     }
 
     /// Imports settings, torrents, and viewed progress from Go TorrServer `config.db` (`bbolt`).
@@ -830,5 +867,77 @@ mod tests {
         let loaded = reopened.load_btsets().expect("reload btsets");
         assert!(!loaded.store_settings_in_json);
         assert_eq!(loaded.cache_size, 96 * 1024 * 1024);
+    }
+
+    #[test]
+    fn staged_json_restores_old_a_on_commit_failure() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+
+        let sets_a = BTSets {
+            store_settings_in_json: true,
+            cache_size: 64 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        db.save_btsets(&sets_a).expect("save A");
+
+        let sets_b = BTSets {
+            store_settings_in_json: true,
+            cache_size: 128 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        let err = {
+            let _guard = db.json_lock.lock();
+            db.commit_with_settings_json_locked(Some(&sets_b), || {
+                Err(anyhow::anyhow!("simulated redb commit failure"))
+            })
+        };
+        assert!(err.is_err());
+        assert!(dir.path().join("settings.json").exists());
+        assert!(!dir.path().join("settings.json.tmp").exists());
+        assert!(!dir.path().join("settings.json.removing").exists());
+
+        let loaded = db.load_btsets().expect("load A");
+        assert_eq!(loaded.cache_size, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn staged_json_keeps_committed_b_when_post_commit_publish_interrupted() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = TorrDb::open(dir.path(), false).expect("open redb");
+
+        let sets_a = BTSets {
+            store_settings_in_json: true,
+            cache_size: 64 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        db.save_btsets(&sets_a).expect("save A");
+
+        let sets_b = BTSets {
+            store_settings_in_json: true,
+            cache_size: 128 * 1024 * 1024,
+            ..BTSets::default()
+        };
+        // Simulate crash right after staging `settings.json -> settings.json.removing`
+        // and committing B into `redb`, before `settings.json.tmp -> settings.json`.
+        let json_path = dir.path().join("settings.json");
+        let removing_path = dir.path().join("settings.json.removing");
+        let tmp_path = dir.path().join("settings.json.tmp");
+        std::fs::rename(&json_path, &removing_path).expect("stage removing");
+        let bytes_b = serde_json::to_vec(&sets_b).expect("serialize B");
+        db.put_raw(SETTINGS_TABLE, SETTINGS_KEY_BITTORR, &bytes_b)
+            .expect("commit B");
+        std::fs::write(&tmp_path, b"{}").expect("leave tmp behind");
+        drop(db);
+
+        let reopened = TorrDb::open(dir.path(), false).expect("reopen redb");
+        let loaded = reopened
+            .load_btsets()
+            .expect("load after interrupted publish");
+        assert_eq!(
+            loaded.cache_size,
+            128 * 1024 * 1024,
+            "committed redb B must win over interrupted JSON publish (I7)"
+        );
     }
 }
