@@ -80,6 +80,37 @@ where
     pub can_steal: S,
 }
 
+/// Tracks mutable per-chunk hedge assignments separately from immutable co-op ownership
+/// and actual first-accepted chunk delivery credit.
+#[derive(Debug, Clone)]
+struct SharedHeadState {
+    slots: Vec<Option<(PeerHandle, Instant)>>,
+    owner_started: HashMap<PeerHandle, Instant>,
+    delivered_chunks: HashMap<PeerHandle, usize>,
+}
+
+impl SharedHeadState {
+    #[cfg(test)]
+    fn new(slots: Vec<Option<(PeerHandle, Instant)>>) -> Self {
+        let mut owner_started = HashMap::new();
+        for (owner, sent_at) in slots.iter().flatten() {
+            owner_started
+                .entry(*owner)
+                .and_modify(|earliest| {
+                    if *sent_at < *earliest {
+                        *earliest = *sent_at;
+                    }
+                })
+                .or_insert(*sent_at);
+        }
+        Self {
+            slots,
+            owner_started,
+            delivered_chunks: HashMap::new(),
+        }
+    }
+}
+
 /// Coordinates piece download state.
 ///
 /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
@@ -91,9 +122,9 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
-    /// Tracks per-chunk assignment `(peer, assigned_at)` when multiple peers co-download
-    /// a large urgent streaming head piece in parallel.
-    shared_head_chunks: HashMap<ValidPieceIndex, Vec<Option<(PeerHandle, Instant)>>>,
+    /// Tracks per-chunk assignment, co-op owners, and delivered credit when multiple peers
+    /// co-download an urgent streaming piece in parallel.
+    shared_head_chunks: HashMap<ValidPieceIndex, SharedHeadState>,
     /// Pieces where co-op download failed hash verification; fall back to single peer.
     no_coop_pieces: HashSet<ValidPieceIndex>,
     /// Pieces undergoing SHA-1 verification.
@@ -336,7 +367,9 @@ impl PieceTracker {
             if !self.shared_head_chunks.contains_key(&head) {
                 let existing = self.inflight.get(&head).cloned();
                 let mut slots = vec![None; total_chunks];
+                let mut owner_started = HashMap::new();
                 if !first_reserve && let Some(info) = existing {
+                    owner_started.insert(info.peer, info.started);
                     for ci in lengths.iter_chunk_infos(head) {
                         if !self.chunks.is_chunk_downloaded(&ci)
                             && let Some(slot) = slots.get_mut(ci.chunk_index as usize)
@@ -345,16 +378,24 @@ impl PieceTracker {
                         }
                     }
                 }
-                self.shared_head_chunks.insert(head, slots);
+                self.shared_head_chunks.insert(
+                    head,
+                    SharedHeadState {
+                        slots,
+                        owner_started,
+                        delivered_chunks: HashMap::new(),
+                    },
+                );
             }
 
-            let slots = self
+            let shared = self
                 .shared_head_chunks
                 .get_mut(&head)
                 .expect("shared_head_chunks just initialized");
-            if slots.len() != total_chunks {
-                slots.resize(total_chunks, None);
+            if shared.slots.len() != total_chunks {
+                shared.slots.resize(total_chunks, None);
             }
+            let slots = &mut shared.slots;
 
             let mut picked = Vec::with_capacity(stripe);
             let start_idx = if pos == 0 {
@@ -468,6 +509,7 @@ impl PieceTracker {
             }
 
             if !picked.is_empty() {
+                shared.owner_started.entry(req.peer).or_insert(now);
                 if first_reserve {
                     self.chunks.reserve_needed_piece(head);
                     let chunks_at_start = self.chunks.downloaded_chunks_count(head);
@@ -738,30 +780,22 @@ impl PieceTracker {
         piece: ValidPieceIndex,
     ) -> Option<CoopCompletion> {
         let now = Instant::now();
-        let mut by_owner: Vec<(PeerHandle, Instant, usize)> = Vec::new();
-        if let Some(slots) = self.shared_head_chunks.remove(&piece) {
-            for (owner, sent_at) in slots.into_iter().flatten() {
-                if let Some((_, earliest, count)) =
-                    by_owner.iter_mut().find(|(o, _, _)| *o == owner)
-                {
-                    if sent_at < *earliest {
-                        *earliest = sent_at;
-                    }
-                    *count += 1;
-                } else {
-                    by_owner.push((owner, sent_at, 1));
-                }
-            }
-        }
+        let owners: Vec<CoopOwnerStat> = if let Some(shared) = self.shared_head_chunks.remove(&piece)
+        {
+            shared
+                .owner_started
+                .into_iter()
+                .map(|(owner, earliest)| {
+                    let chunks = shared.delivered_chunks.get(&owner).copied().unwrap_or(0);
+                    (owner, now.saturating_duration_since(earliest), chunks)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let inflight = self.inflight.remove(&piece)?;
         self.checking.insert(piece);
         let full_elapsed = now.saturating_duration_since(inflight.started);
-        let owners = by_owner
-            .into_iter()
-            .map(|(owner, earliest, chunks)| {
-                (owner, now.saturating_duration_since(earliest), chunks)
-            })
-            .collect();
         Some((full_elapsed, owners))
     }
 
@@ -822,22 +856,25 @@ impl PieceTracker {
     /// For co-operatively downloaded urgent head pieces, only clears this peer's
     /// uncompleted chunk claims so healthy peers continue finishing the piece.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
-        for slots in self.shared_head_chunks.values_mut() {
-            for slot in slots.iter_mut() {
+        for shared in self.shared_head_chunks.values_mut() {
+            for slot in shared.slots.iter_mut() {
                 if matches!(slot, Some((owner, _)) if *owner == peer) {
                     *slot = None;
                 }
             }
+            shared.owner_started.remove(&peer);
         }
 
         // Collect non-shared pieces or shared pieces with no remaining active owners,
-        // and reassign primary owner if a remaining co-op peer still holds chunks.
+        // and reassign primary owner deterministically to the earliest surviving owner.
         let mut pieces_to_release = Vec::new();
         for (p, info) in &mut self.inflight {
-            if let Some(slots) = self.shared_head_chunks.get(p) {
-                if let Some((next_owner, _)) = slots.iter().flatten().next() {
+            if let Some(shared) = self.shared_head_chunks.get(p) {
+                if let Some((&next_owner, _)) =
+                    shared.owner_started.iter().min_by_key(|&(_, ts)| ts)
+                {
                     if info.peer == peer {
-                        info.peer = *next_owner;
+                        info.peer = next_owner;
                     }
                 } else {
                     pieces_to_release.push(*p);
@@ -887,10 +924,10 @@ impl PieceTracker {
                 continue;
             };
             let mut owners = vec![info.peer];
-            if let Some(slots) = self.shared_head_chunks.remove(&piece) {
-                for slot in slots.into_iter().flatten() {
-                    if !owners.contains(&slot.0) {
-                        owners.push(slot.0);
+            if let Some(shared) = self.shared_head_chunks.remove(&piece) {
+                for owner in shared.owner_started.into_keys() {
+                    if !owners.contains(&owner) {
+                        owners.push(owner);
                     }
                 }
             }
@@ -956,18 +993,35 @@ impl PieceTracker {
     // === PASS-THROUGH METHODS ===
 
     /// Mark a chunk as downloaded. Returns the result indicating if the piece is complete.
+    #[allow(dead_code)]
     pub fn mark_chunk_downloaded(
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
+    ) -> Option<ChunkMarkingResult> {
+        self.mark_chunk_downloaded_from(piece, None)
+    }
+
+    /// Mark a chunk as downloaded, crediting `from_peer` when the chunk was first accepted
+    /// on a shared co-op piece (without inserting unsolicited peers into `owner_started`).
+    pub fn mark_chunk_downloaded_from(
+        &mut self,
+        piece: &Piece<ByteBuf<'_>>,
+        from_peer: Option<PeerHandle>,
     ) -> Option<ChunkMarkingResult> {
         let res = self.chunks.mark_chunk_downloaded(piece);
         if matches!(
             res,
             Some(ChunkMarkingResult::NotCompleted | ChunkMarkingResult::Completed)
         ) && let Some(valid_idx) = self.chunks.get_lengths().validate_piece_index(piece.index)
-            && let Some(inflight) = self.inflight.get_mut(&valid_idx)
         {
-            inflight.last_chunk_at = Instant::now();
+            if let Some(inflight) = self.inflight.get_mut(&valid_idx) {
+                inflight.last_chunk_at = Instant::now();
+            }
+            if let (Some(peer), Some(shared)) =
+                (from_peer, self.shared_head_chunks.get_mut(&valid_idx))
+            {
+                *shared.delivered_chunks.entry(peer).or_insert(0) += 1;
+            }
         }
         res
     }
@@ -1789,6 +1843,20 @@ mod tests {
             .expect("fast co-op peer acquires 96-chunk stripe");
         assert_eq!(chunks2.len(), 96);
 
+        let buf = vec![0u8; librqbit_core::constants::CHUNK_SIZE as usize];
+        for ci in &chunks1 {
+            let _ = tracker.mark_chunk_downloaded_from(
+                &Piece::from_data(ci.piece_index.get(), ci.offset, &buf),
+                Some(peer(1)),
+            );
+        }
+        for ci in &chunks2 {
+            let _ = tracker.mark_chunk_downloaded_from(
+                &Piece::from_data(ci.piece_index.get(), ci.offset, &buf),
+                Some(peer(2)),
+            );
+        }
+
         let (_, owners) = tracker
             .take_inflight_with_coop_owners(p0)
             .expect("coop owners");
@@ -2033,7 +2101,7 @@ mod tests {
         // Claim remaining chunks via peer(2) with older timestamp on chunk 100 (far from sc=20)
         // and slightly newer timestamp on chunk 30 (outside 8-chunk micro-hedge frontier, within 32 of sc=20).
         let now = Instant::now();
-        let slots = tracker.shared_head_chunks.get_mut(&p0).unwrap();
+        let slots = &mut tracker.shared_head_chunks.get_mut(&p0).unwrap().slots;
         for (i, slot) in slots.iter_mut().enumerate() {
             if slot.is_none() {
                 let ts = if i == 100 {
@@ -2385,7 +2453,7 @@ mod tests {
         let total_chunks = lengths.chunks_per_piece(p0) as usize;
         tracker
             .shared_head_chunks
-            .insert(p0, vec![Some((peer(1), aged)); total_chunks]);
+            .insert(p0, SharedHeadState::new(vec![Some((peer(1), aged)); total_chunks]));
 
         // Peer(1) calls again: chunk 0 is still actively requested, chunks >= 1 were aborted (already_requested == false).
         // Pass 2 must recover peer(1)'s own aged unrequested slots while skipping chunk 0.
@@ -2756,7 +2824,9 @@ mod tests {
                 expected_candidates.push((sent_at, ci));
             }
         }
-        tracker.shared_head_chunks.insert(p0, slots);
+        tracker
+            .shared_head_chunks
+            .insert(p0, SharedHeadState::new(slots));
 
         let key_fn = |&(sent_at, ci): &(Instant, ChunkInfo)| {
             let far = ((ci.chunk_index as usize + total_chunks - start_idx) % total_chunks) >= 32;
@@ -2836,13 +2906,17 @@ mod tests {
 
         // Seed unclaimed shared_head_chunks on p3 so a joining peer has chunks to pick.
         let total = lengths.chunks_per_piece(p3) as usize;
-        tracker.shared_head_chunks.insert(p3, vec![None; total]);
+        tracker
+            .shared_head_chunks
+            .insert(p3, SharedHeadState::new(vec![None; total]));
 
         // With bounded_preload_only = false, pos == 3 is outside urgent window (take(3)),
         // so peer(2) must not CoopJoin p3 when p0..p2 have no unclaimed slots.
         let mut slots_full = vec![Some((peer(1), Instant::now())); total];
         for p in [p0, p1, p2] {
-            tracker.shared_head_chunks.insert(p, slots_full.clone());
+            tracker
+                .shared_head_chunks
+                .insert(p, SharedHeadState::new(slots_full.clone()));
         }
         let non_preload = tracker.acquire_streaming_chunks(
             AcquireRequest {
@@ -2893,7 +2967,9 @@ mod tests {
 
         // First-reserve on p4 at pos == 4 must be blocked by storage_max_inflight = Some(4).
         slots_full.iter_mut().for_each(|s| *s = Some((peer(1), Instant::now())));
-        tracker.shared_head_chunks.insert(p3, slots_full);
+        tracker
+            .shared_head_chunks
+            .insert(p3, SharedHeadState::new(slots_full));
         let capped = tracker.acquire_streaming_chunks(
             AcquireRequest {
                 peer: peer(2),
@@ -2936,7 +3012,7 @@ mod tests {
         tracker.reserve_piece(p0, peer(1));
 
         // 1. At 20ms (< 60ms fast threshold): micro-hedge silent, only unclaimed Pass 1 picked.
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(20), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(1), Duration::from_millis(20), 4)));
         let (_, picked_20, _) = tracker
             .acquire_streaming_chunks(
                 AcquireRequest {
@@ -2960,7 +3036,7 @@ mod tests {
         assert!(picked_20.iter().all(|c| c.chunk_index >= 4));
 
         // 2. Fast peer at 70ms (>= 60ms): duplicates frontier 0..4 and tops up from Pass 1 (4..8).
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(70), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(1), Duration::from_millis(70), 4)));
         let (_, picked_fast, _) = tracker
             .acquire_streaming_chunks(
                 AcquireRequest {
@@ -2985,7 +3061,7 @@ mod tests {
         assert_eq!(ids_fast, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 
         // 3. Unknown-speed peer at 110ms (>= 100ms): duplicates frontier 0..4 and tops up.
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(110), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(1), Duration::from_millis(110), 4)));
         let (_, picked_unk, _) = tracker
             .acquire_streaming_chunks(
                 AcquireRequest {
@@ -3012,7 +3088,7 @@ mod tests {
         );
 
         // 4. Slow peer: skipped (only unclaimed Pass 1 or head skip).
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(200), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(1), Duration::from_millis(200), 4)));
         let picked_slow = tracker.acquire_streaming_chunks(
             AcquireRequest {
                 peer: peer(2),
@@ -3034,7 +3110,7 @@ mod tests {
         assert!(picked_slow.is_none());
 
         // 5. Own chunks: never micro-hedged.
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(2), Duration::from_millis(200), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(2), Duration::from_millis(200), 4)));
         let (_, picked_own, _) = tracker
             .acquire_streaming_chunks(
                 AcquireRequest {
@@ -3058,7 +3134,7 @@ mod tests {
         assert!(picked_own.iter().all(|c| c.chunk_index >= 4));
 
         // 6. head_start_chunk == None: micro-hedge silent, only unclaimed Pass 1 picked.
-        tracker.shared_head_chunks.insert(p0, seed_slots(peer(1), Duration::from_millis(200), 4));
+        tracker.shared_head_chunks.insert(p0, SharedHeadState::new(seed_slots(peer(1), Duration::from_millis(200), 4)));
         let (_, picked_none, _) = tracker
             .acquire_streaming_chunks(
                 AcquireRequest {
@@ -3102,7 +3178,9 @@ mod tests {
             };
             *slot = Some((peer(1), now - age));
         }
-        tracker.shared_head_chunks.insert(p0, slots);
+        tracker
+            .shared_head_chunks
+            .insert(p0, SharedHeadState::new(slots));
 
         let (got_piece, got_chunks, got_kind) = tracker
             .acquire_streaming_chunks(
@@ -3161,5 +3239,174 @@ mod tests {
             old_ts,
             "duplicate chunk must not bump last_chunk_at"
         );
+    }
+
+    #[test]
+    fn hedged_piece_retains_original_owner_for_cancel_and_credits_only_deliveries() {
+        let buf = vec![0u8; librqbit_core::constants::CHUNK_SIZE as usize];
+        let run_case = |deliver_peer: PeerHandle, expected_a: usize, expected_b: usize| {
+            let (mut tracker, lengths, file_infos, file_priorities) = make_test_tracker_256(1);
+            let p0 = lengths.validate_piece_index(0).unwrap();
+            let a = peer(1);
+            let b = peer(2);
+            let c_unsolicited = peer(3);
+
+            // A claims 0..8
+            let (_, picked_a, _) = tracker
+                .acquire_streaming_chunks(
+                    AcquireRequest {
+                        peer: a,
+                        peer_avg_time: Some(Duration::from_millis(200)),
+                        priority_pieces: vec![p0].into_iter(),
+                        file_priorities: &file_priorities,
+                        file_infos: &file_infos,
+                        peer_has_piece: |_| true,
+                        can_steal: |_| false,
+                    },
+                    8,
+                    true,
+                    None,
+                    Some((p0, 0)),
+                    false,
+                    |_| true,
+                    |_| false,
+                )
+                .expect("A picks 0..8");
+            assert_eq!(picked_a.len(), 8);
+
+            // Age A's slots past micro-hedge threshold so B hedges 0..8.
+            let aged = Instant::now() - Duration::from_millis(120);
+            let shared = tracker.shared_head_chunks.get_mut(&p0).unwrap();
+            for s in shared.slots.iter_mut().take(8).flatten() {
+                s.1 = aged;
+            }
+            let (_, picked_b, _) = tracker
+                .acquire_streaming_chunks(
+                    AcquireRequest {
+                        peer: b,
+                        peer_avg_time: Some(Duration::from_millis(200)),
+                        priority_pieces: vec![p0].into_iter(),
+                        file_priorities: &file_priorities,
+                        file_infos: &file_infos,
+                        peer_has_piece: |_| true,
+                        can_steal: |_| false,
+                    },
+                    8,
+                    true,
+                    None,
+                    Some((p0, 0)),
+                    false,
+                    |_| true,
+                    |_| false,
+                )
+                .expect("B hedges 0..8");
+            assert_eq!(
+                picked_b.iter().map(|c| c.chunk_index).collect::<Vec<_>>(),
+                (0..8).collect::<Vec<_>>()
+            );
+
+            // Deliver chunks 0..8 from `deliver_peer`, plus 1 unsolicited chunk 8 from peer(3).
+            for idx in 0..8u32 {
+                let _ = tracker.mark_chunk_downloaded_from(
+                    &Piece::from_data(0, idx * librqbit_core::constants::CHUNK_SIZE, &buf),
+                    Some(deliver_peer),
+                );
+            }
+            let _ = tracker.mark_chunk_downloaded_from(
+                &Piece::from_data(0, 8 * librqbit_core::constants::CHUNK_SIZE, &buf),
+                Some(c_unsolicited),
+            );
+
+            let (_, owners) = tracker.take_inflight_with_coop_owners(p0).expect("owners");
+            let a_stat = owners.iter().find(|&&(h, _, _)| h == a).expect("A retained");
+            let b_stat = owners.iter().find(|&&(h, _, _)| h == b).expect("B retained");
+            assert_eq!(a_stat.2, expected_a);
+            assert_eq!(b_stat.2, expected_b);
+            assert!(
+                !owners.iter().any(|&(h, _, _)| h == c_unsolicited),
+                "unsolicited peer delivery must not enter owner_started"
+            );
+        };
+
+        // (a) A delivers -> A=8, B=0
+        run_case(peer(1), 8, 0);
+        // (b) B delivers -> B=8, A=0
+        run_case(peer(2), 0, 8);
+
+        // Non-shared piece returns empty coop_owners for single-peer full credit.
+        let (mut tracker, lengths, _, _) = make_test_tracker_256(1);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        tracker.reserve_piece(p0, peer(1));
+        let (_, owners) = tracker.take_inflight_with_coop_owners(p0).expect("non-shared");
+        assert!(owners.is_empty());
+    }
+
+    #[test]
+    fn hedged_piece_prune_cancels_all_owners_and_hedger_death_preserves_original() {
+        let (mut tracker, lengths, file_infos, file_priorities) = make_test_tracker_256(1);
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let a = peer(1);
+        let b = peer(2);
+
+        let _ = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: a,
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+        let aged = Instant::now() - Duration::from_millis(120);
+        for s in tracker.shared_head_chunks.get_mut(&p0).unwrap().slots.iter_mut().take(8).flatten() {
+            s.1 = aged;
+        }
+        let _ = tracker
+            .acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: b,
+                    peer_avg_time: Some(Duration::from_millis(200)),
+                    priority_pieces: vec![p0].into_iter(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |_| true,
+                    can_steal: |_| false,
+                },
+                8,
+                true,
+                None,
+                Some((p0, 0)),
+                false,
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+
+        // B dies: A remains owner and piece stays inflight.
+        assert!(tracker.release_pieces_owned_by(b).is_empty());
+        assert_eq!(tracker.get_inflight(p0).unwrap().peer, a);
+
+        // Re-add B as owner, then prune: both A and B are returned for cancellation.
+        tracker
+            .shared_head_chunks
+            .get_mut(&p0)
+            .unwrap()
+            .owner_started
+            .insert(b, Instant::now());
+        let pruned = tracker.prune_abandoned_inflight(|_, _| false);
+        assert_eq!(pruned.len(), 1);
+        assert!(pruned[0].1.contains(&a));
+        assert!(pruned[0].1.contains(&b));
     }
 }

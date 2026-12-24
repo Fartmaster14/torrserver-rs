@@ -338,6 +338,7 @@ impl LivePeerState {
         self.inflight_requests.len()
     }
 
+    #[allow(dead_code)]
     pub fn has_inflight_request(&self, chunk: &ChunkInfo) -> bool {
         self.inflight_requests.contains(chunk)
     }

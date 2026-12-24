@@ -223,7 +223,7 @@ fn write_chunk_and_mark(
             );
             return Ok(None);
         }
-        let chunk_marking_result = pt.mark_chunk_downloaded(piece);
+        let chunk_marking_result = pt.mark_chunk_downloaded_from(piece, Some(addr));
         trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
         match chunk_marking_result {
@@ -353,6 +353,7 @@ fn finalize_completed_piece(
             let total_chunks = state.lengths.chunks_per_piece(piece_index) as usize;
             let qualifies_coop_credit =
                 |chunks: usize| chunks >= 8 || chunks.saturating_mul(7) >= total_chunks;
+            let contributors = coop_owners.iter().filter(|&&(_, _, c)| c > 0).count();
             if let Some(&(_, elapsed, chunks)) =
                 coop_owners.iter().find(|&&(owner, _, _)| owner == addr)
             {
@@ -362,7 +363,7 @@ fn finalize_completed_piece(
             } else {
                 counters.on_piece_completed(piece_len, full_piece_download_time);
             }
-            let owner_count = coop_owners.len().max(1) as u64;
+            let owner_count = contributors.max(1) as u64;
             for &(owner, owner_elapsed, owner_chunks) in &coop_owners {
                 if owner != addr && qualifies_coop_credit(owner_chunks) {
                     state.peers.with_peer(owner, |p| {
@@ -381,7 +382,8 @@ fn finalize_completed_piece(
             state.transmit_haves(piece_index);
         }
         false => {
-            let was_coop = coop_owners.len() > 1;
+            let contributors = coop_owners.iter().filter(|&&(_, _, c)| c > 0).count();
+            let was_coop = contributors > 1;
             {
                 let mut g = state.lock_write("mark_piece_broken");
                 match g.get_pieces_mut() {
@@ -1819,6 +1821,12 @@ const IDLE_POLL_FAR_MS: u64 = 250;
 const UPLOAD_TIT_FOR_TAT_BURST_BYTES: u64 = 100 * 1024;
 
 #[derive(Debug)]
+struct PeerAcquireSnapshot {
+    seeder: bool,
+    bitfield: Option<BF>,
+    inflight_reqs: HashSet<ChunkInfo>,
+}
+
 enum AcquireChunks {
     Chunks(Vec<ChunkInfo>),
     Idle { has_priority_piece: bool },
@@ -2330,6 +2338,34 @@ impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
         let handle = self.addr;
+
+        // Release pieces strictly BEFORE taking `peers.states.get_mut(&handle)` (I6) so no
+        // DashMap shard guard is ever held across `_locked` or `per_piece_locks`, and so a
+        // newly arriving peer reusing `self.addr` cannot have its reservations wiped.
+        let is_finished = error.is_some() && self.state.is_finished_and_no_active_streams();
+        let mut released: Vec<ValidPieceIndex> = Vec::new();
+        let mut captured_err: Option<crate::Error> = None;
+        {
+            let mut g = self.state.lock_write("mark_chunk_requests_canceled");
+            match g.get_pieces_mut() {
+                Ok(pt) => {
+                    released = pt.release_pieces_owned_by(self.addr);
+                    if !released.is_empty() {
+                        trace!(
+                            "peer dead, released {} in-flight pieces to retiring",
+                            released.len()
+                        );
+                    }
+                }
+                Err(e) => {
+                    captured_err = Some(e);
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.state.discard_and_finish_retiring(&released);
+        }
+
         let mut pe = match peers.states.get_mut(&handle) {
             Some(peer) => TimedExistence::new(peer, "on_peer_died"),
             None => {
@@ -2339,39 +2375,23 @@ impl PeerHandler {
                     addr=?handle,
                     "bug: peer not found in table. Forgetting it forever"
                 );
+                if !released.is_empty() {
+                    self.state.new_pieces_notify.notify_waiters();
+                }
+                if let Some(err) = captured_err {
+                    return Err(err);
+                }
                 return Ok(());
             }
         };
         let prev = pe.value_mut().take_state(peers);
-        let mut released: Vec<ValidPieceIndex> = Vec::new();
         let mut had_inflight = false;
-        let mut captured_err: Option<crate::Error> = None;
 
         match prev {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
-                let mut g = self.state.lock_write("mark_chunk_requests_canceled");
-
-                // Release all pieces owned by this peer (moving them into `retiring` until
-                // RAM buffers are discarded outside `pe` and `_locked`).
-                match g.get_pieces_mut() {
-                    Ok(pt) => {
-                        released = pt.release_pieces_owned_by(self.addr);
-                        if !released.is_empty() {
-                            trace!(
-                                "peer dead, released {} in-flight pieces to retiring",
-                                released.len()
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        captured_err = Some(e);
-                    }
-                }
-
-                // Also handle any active chunk-level inflight requests.
+                had_inflight = live.inflight_requests().next().is_some();
                 for req in live.inflight_requests() {
-                    had_inflight = true;
                     trace!(
                         "peer dead, marking chunk request cancelled, index={}, chunk={}",
                         req.piece_index.get(),
@@ -2382,6 +2402,10 @@ impl PeerHandler {
             PeerState::NotNeeded => {
                 // Restore it as std::mem::take() replaced it above.
                 pe.value_mut().set_state(PeerState::NotNeeded, peers);
+                drop(pe);
+                if !released.is_empty() {
+                    self.state.new_pieces_notify.notify_waiters();
+                }
                 return Ok(());
             }
             s @ PeerState::Queued | s @ PeerState::Dead => {
@@ -2394,6 +2418,9 @@ impl PeerHandler {
                 // Prevent deadlocks.
                 drop(pe);
                 self.state.peers.drop_peer(handle);
+                if !released.is_empty() {
+                    self.state.new_pieces_notify.notify_waiters();
+                }
                 return Ok(());
             }
         };
@@ -2406,7 +2433,7 @@ impl PeerHandler {
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
         } else {
             self.counters.errors.fetch_add(1, Ordering::Relaxed);
-            if self.state.is_finished_and_no_active_streams() {
+            if is_finished {
                 debug!("torrent finished, not re-queueing");
                 pe.value_mut().set_state(PeerState::NotNeeded, peers);
             } else {
@@ -2424,12 +2451,8 @@ impl PeerHandler {
             }
         }
 
-        // Prevent deadlocks: drop DashMap shard guard before discarding RAM buffers / locking `_locked`.
         drop(pe);
 
-        if !released.is_empty() {
-            self.state.discard_and_finish_retiring(&released);
-        }
         if !released.is_empty() || had_inflight {
             self.state.new_pieces_notify.notify_waiters();
         }
@@ -2495,6 +2518,134 @@ impl PeerHandler {
         Ok(())
     }
 
+    fn snapshot_peer_for_acquire(&self) -> Option<PeerAcquireSnapshot> {
+        self.state.peers.with_live(self.addr, |live| {
+            let seeder = live.seeder;
+            let bitfield = (!seeder).then(|| live.bitfield.clone());
+            let inflight_reqs = if live.requested_inflight_count() == 0 {
+                HashSet::new()
+            } else {
+                live.inflight_requests_debug().clone()
+            };
+            PeerAcquireSnapshot {
+                seeder,
+                bitfield,
+                inflight_reqs,
+            }
+        })
+    }
+
+    fn select_chunks_from_snapshot(
+        &self,
+        snap: &PeerAcquireSnapshot,
+        adaptive: &AdaptiveWindowState,
+        max_batch: usize,
+    ) -> crate::Result<(AcquireChunks, Option<(SocketAddr, ValidPieceIndex)>)> {
+        let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
+        let peer_avg_time = self.counters.average_piece_download_time().or_else(|| {
+            ema_peer_avg_time(
+                adaptive.rate_ema_bps(),
+                self.state.lengths.default_piece_length(),
+            )
+        });
+        let peer_has_piece = |p: ValidPieceIndex| {
+            snap.seeder
+                || snap
+                    .bitfield
+                    .as_ref()
+                    .and_then(|bf| bf.get(p.get() as usize).map(|v| *v))
+                    == Some(true)
+        };
+
+        let acquired = {
+            let mut g = self.state.lock_write("acquire_next_piece");
+            let TorrentStateLocked {
+                pieces,
+                file_priorities,
+                ..
+            } = &mut **g;
+            let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+            let coop_multi_peer = self.state.peers.stats.live.load(Ordering::Relaxed) >= 2;
+            let head_start_chunk = self.state.streams.head_chunk_offset(&self.state.lengths);
+            let bounded_preload_only = self.state.streams.is_bounded_preload_only();
+            pieces.acquire_streaming_chunks(
+                AcquireRequest {
+                    peer: self.addr,
+                    peer_avg_time,
+                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    file_priorities,
+                    file_infos: &self.state.metadata.file_infos,
+                    peer_has_piece,
+                    can_steal: |p| {
+                        self.state.per_piece_locks[p.get_usize()]
+                            .try_write()
+                            .is_some()
+                    },
+                },
+                max_batch,
+                coop_multi_peer,
+                self.state.files.max_inflight_pieces(),
+                head_start_chunk,
+                bounded_preload_only,
+                |p| self.state.files.allow_piece_acquire(p),
+                |ci| snap.inflight_reqs.contains(ci),
+            )
+        };
+
+        let chunks = match acquired {
+            Some((_, chunks, AcquireResult::Reserved(_) | AcquireResult::CoopJoined(_))) => {
+                AcquireChunks::Chunks(chunks)
+            }
+            Some((piece, chunks, AcquireResult::Stolen { from_peer, .. })) => {
+                if from_peer != self.addr {
+                    steal_info = Some((from_peer, piece));
+                }
+                AcquireChunks::Chunks(chunks)
+            }
+            Some((_, _, AcquireResult::NoneAvailable)) | None => {
+                let has_priority_piece = snap.seeder
+                    || self
+                        .state
+                        .streams
+                        .iter_next_pieces(&self.state.lengths)
+                        .take(8)
+                        .any(peer_has_piece);
+                AcquireChunks::Idle { has_priority_piece }
+            }
+        };
+        Ok((chunks, steal_info))
+    }
+
+    fn revalidate_and_finalize_acquire(
+        &self,
+        acquired: AcquireChunks,
+        steal_info: Option<(SocketAddr, ValidPieceIndex)>,
+    ) -> AcquireChunks {
+        if let Some((from_peer, piece)) = steal_info {
+            self.state.peers.on_steal(from_peer, self.addr, piece);
+        }
+        if matches!(acquired, AcquireChunks::Chunks(_)) {
+            let still_live = self.state.peers.with_live(self.addr, |_| ()).is_some();
+            if !still_live {
+                let released = {
+                    let mut g = self.state.lock_write("release_stale_acquire");
+                    g.get_pieces_mut()
+                        .ok()
+                        .map(|pt| pt.release_pieces_owned_by(self.addr))
+                        .unwrap_or_default()
+                };
+                if !released.is_empty() {
+                    self.state.discard_and_finish_retiring(&released);
+                    self.state.new_pieces_notify.notify_waiters();
+                }
+                return AcquireChunks::Idle {
+                    has_priority_piece: false,
+                };
+            }
+        }
+        acquired
+    }
+
     fn acquire_next_piece_chunks(
         &self,
         adaptive: &AdaptiveWindowState,
@@ -2511,85 +2662,14 @@ impl PeerHandler {
         // so rapid seeking doesn't saturate the in-flight limit or peer pipelines.
         self.state.prune_abandoned_inflight_pieces();
 
-        let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
-        let peer_avg_time = self.counters.average_piece_download_time().or_else(|| {
-            ema_peer_avg_time(
-                adaptive.rate_ema_bps(),
-                self.state.lengths.default_piece_length(),
-            )
-        });
-
-        let result = self
-            .state
-            .peers
-            .with_live_mut(self.addr, "acquire_next_piece", |live| {
-                let mut g = self.state.lock_write("acquire_next_piece");
-
-                let bf = &live.bitfield;
-                let TorrentStateLocked {
-                    pieces,
-                    file_priorities,
-                    ..
-                } = &mut **g;
-                let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-                let coop_multi_peer =
-                    self.state.peers.stats.live.load(Ordering::Relaxed) >= 2;
-                let head_start_chunk = self.state.streams.head_chunk_offset(&self.state.lengths);
-                let bounded_preload_only = self.state.streams.is_bounded_preload_only();
-                let acquired = pieces.acquire_streaming_chunks(
-                    AcquireRequest {
-                        peer: self.addr,
-                        peer_avg_time,
-                        priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
-                        file_priorities,
-                        file_infos: &self.state.metadata.file_infos,
-                        peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
-                        can_steal: |p| {
-                            self.state.per_piece_locks[p.get_usize()]
-                                .try_write()
-                                .is_some()
-                        },
-                    },
-                    max_chunks,
-                    coop_multi_peer,
-                    self.state.files.max_inflight_pieces(),
-                    head_start_chunk,
-                    bounded_preload_only,
-                    |p| self.state.files.allow_piece_acquire(p),
-                    |ci| live.has_inflight_request(ci),
-                );
-
-                match acquired {
-                    Some((_, chunks, AcquireResult::Reserved(_) | AcquireResult::CoopJoined(_))) => {
-                        Ok(AcquireChunks::Chunks(chunks))
-                    }
-                    Some((piece, chunks, AcquireResult::Stolen { from_peer, .. })) => {
-                        if from_peer != self.addr {
-                            steal_info = Some((from_peer, piece));
-                        }
-                        Ok(AcquireChunks::Chunks(chunks))
-                    }
-                    Some((_, _, AcquireResult::NoneAvailable)) | None => {
-                        let has_priority_piece = live.seeder
-                            || self
-                                .state
-                                .streams
-                                .iter_next_pieces(&self.state.lengths)
-                                .take(8)
-                                .any(|p| bf.get(p.get() as usize).is_some_and(|v| *v));
-                        Ok(AcquireChunks::Idle { has_priority_piece })
-                    }
-                }
-            })
-            .unwrap_or(Ok(AcquireChunks::Idle {
+        let Some(snap) = self.snapshot_peer_for_acquire() else {
+            return Ok(AcquireChunks::Idle {
                 has_priority_piece: false,
-            }));
-
-        if let Some((from_peer, piece)) = steal_info {
-            self.state.peers.on_steal(from_peer, self.addr, piece);
-        }
-
-        result
+            });
+        };
+        let (acquired, steal_info) =
+            self.select_chunks_from_snapshot(&snap, adaptive, max_chunks)?;
+        Ok(self.revalidate_and_finalize_acquire(acquired, steal_info))
     }
 
     fn effective_uploaded_bytes(&self) -> u64 {
@@ -4486,6 +4566,7 @@ mod stall_rotation_tests {
         discards: Arc<std::sync::Mutex<Vec<u32>>>,
         active_piece: Arc<std::sync::atomic::AtomicU32>,
         evict_calls: Arc<AtomicUsize>,
+        return_bad_data: Arc<AtomicBool>,
     }
 
     impl crate::storage::StorageFactory for SpyStorageFactory {
@@ -4499,6 +4580,7 @@ mod stall_rotation_tests {
                 discards: Arc::clone(&self.discards),
                 active_piece: Arc::clone(&self.active_piece),
                 evict_calls: Arc::clone(&self.evict_calls),
+                return_bad_data: Arc::clone(&self.return_bad_data),
             })
         }
         fn clone_box(&self) -> crate::storage::BoxStorageFactory {
@@ -4510,6 +4592,7 @@ mod stall_rotation_tests {
         discards: Arc<std::sync::Mutex<Vec<u32>>>,
         active_piece: Arc<std::sync::atomic::AtomicU32>,
         evict_calls: Arc<AtomicUsize>,
+        return_bad_data: Arc<AtomicBool>,
     }
 
     impl crate::storage::TorrentStorage for SpyStorage {
@@ -4520,7 +4603,12 @@ mod stall_rotation_tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        fn pread_exact(&self, _file_id: usize, _offset: u64, _buf: &mut [u8]) -> anyhow::Result<()> {
+        fn pread_exact(&self, _file_id: usize, _offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+            if self.return_bad_data.load(Ordering::Acquire) {
+                // Corrupt payload so SHA-1 validation returns `Ok(false)`.
+                buf.fill(0x99);
+                return Ok(());
+            }
             // Return error so initial checksum validation starts with `have = 0`.
             anyhow::bail!("empty spy storage")
         }
@@ -4541,6 +4629,7 @@ mod stall_rotation_tests {
                 discards: Arc::clone(&self.discards),
                 active_piece: Arc::clone(&self.active_piece),
                 evict_calls: Arc::clone(&self.evict_calls),
+                return_bad_data: Arc::clone(&self.return_bad_data),
             }))
         }
         fn supports_piece_eviction(&self) -> bool {
@@ -4592,6 +4681,7 @@ mod stall_rotation_tests {
             discards: Arc::new(std::sync::Mutex::new(Vec::new())),
             active_piece: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             evict_calls: Arc::new(AtomicUsize::new(0)),
+            return_bad_data: Arc::new(AtomicBool::new(false)),
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let opts = SessionOptions {
@@ -4851,6 +4941,109 @@ mod stall_rotation_tests {
         assert!(
             started.elapsed() < Duration::from_millis(IDLE_POLL_FAR_MS / 2),
             "on_have wakeup must be immediate, not wait for IDLE_POLL_FAR_MS"
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidate_acquire_releases_piece_when_peer_dies_after_snapshot() {
+        let (_tmp, _session, live, spy, p0, _p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6895".parse().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        live.peers.states.insert(
+            peer_addr,
+            Peer::new_live_for_incoming_connection(
+                peer_addr,
+                Id20::new([5u8; 20]),
+                tx.clone(),
+                &live.peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        live.peers.with_live_mut(peer_addr, "set_seeder", |l| {
+            l.seeder = true;
+        });
+        let handler = PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new({
+                let mut fc = PeerFlowControl::new(16);
+                fc.i_am_choked = false;
+                fc
+            }),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: peer_addr,
+            incoming: false,
+            tx,
+            first_message_received: AtomicBool::new(true),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        };
+        let adaptive = AdaptiveWindowState::new(Instant::now(), 0);
+        let snap = handler.snapshot_peer_for_acquire().expect("snapshot");
+        let (acquired, steal_info) = handler
+            .select_chunks_from_snapshot(&snap, &adaptive, 16)
+            .expect("select ok");
+        assert!(matches!(acquired, AcquireChunks::Chunks(_)));
+
+        // Transition peer to NotNeeded between select and revalidate.
+        live.peers.with_peer_mut(peer_addr, "to_not_needed", |p| {
+            p.set_state(PeerState::NotNeeded, &live.peers);
+        });
+        let final_res = handler.revalidate_and_finalize_acquire(acquired, steal_info);
+        assert!(matches!(
+            final_res,
+            AcquireChunks::Idle {
+                has_priority_piece: false
+            }
+        ));
+        assert_eq!(*spy.discards.lock().unwrap(), vec![p0.get()]);
+        assert!(
+            live.lock_read("check_requeued")
+                .get_pieces()
+                .unwrap()
+                .chunks()
+                .is_piece_queued(p0)
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_completed_piece_hash_fail_bans_single_contributor_despite_zero_delivery_hedger()
+    {
+        let (_tmp, _session, live, spy, p0, _p1) = make_test_live_with_spy().await;
+        spy.return_bad_data.store(true, Ordering::Release);
+        let bad_peer: SocketAddr = "10.0.0.1:6881".parse().unwrap();
+        let hedger: SocketAddr = "10.0.0.2:6881".parse().unwrap();
+        {
+            let mut g = live.lock_write("seed_checking");
+            let pt = g.get_pieces_mut().unwrap();
+            pt.reserve_piece_for_test(p0, bad_peer);
+            assert!(pt.take_inflight_with_coop_owners(p0).is_some());
+            assert!(pt.is_checking(p0));
+        }
+        let guard = OwnedCheckingPieceGuard::new(Arc::clone(&live), p0);
+        let completion = (
+            Duration::from_millis(50),
+            vec![
+                (bad_peer, Duration::from_millis(50), 1usize),
+                (hedger, Duration::from_millis(10), 0usize),
+            ],
+        );
+        let res = finalize_completed_piece(
+            guard,
+            bad_peer,
+            &AtomicPeerCounters::default(),
+            completion,
+        );
+        assert!(res.is_err());
+        assert!(
+            live.banned_ips.read().contains(&bad_peer.ip()),
+            "zero-delivery hedger must not shield single corrupt contributor from IP ban"
         );
     }
 }
