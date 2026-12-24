@@ -568,9 +568,29 @@ async fn start_local_seeder(
     Ok((seeder, torrent_bytes, hash_hex, announce_url))
 }
 
+#[derive(Debug, Clone, Default)]
+struct ResourceSample {
+    peak_rss_mib: f64,
+    avg_cpu_pct: f64,
+    peak_cpu_pct: f64,
+    sample_count: usize,
+}
+
+fn validate_resource_sample(
+    init_res: anyhow::Result<ResourceSample>,
+    pid_u32: u32,
+) -> anyhow::Result<ResourceSample> {
+    let sample = init_res?;
+    if sample.sample_count == 0 {
+        bail!("process sampler collected 0 samples for pid {pid_u32}");
+    }
+    Ok(sample)
+}
+
 struct ProcessSampler {
+    pid_u32: u32,
     stop: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<(f64, f64, f64)>,
+    handle: tokio::task::JoinHandle<anyhow::Result<ResourceSample>>,
 }
 
 impl ProcessSampler {
@@ -579,16 +599,15 @@ impl ProcessSampler {
         let stop_flag = Arc::clone(&stop);
         let handle = tokio::spawn(async move {
             let pid = Pid::from_u32(pid_u32);
-            let Ok(mut sys) = System::new() else {
-                return (0.0, 0.0, 0.0);
-            };
+            let mut sys =
+                System::new().map_err(|e| anyhow::anyhow!("sysinfo System::new failed: {e}"))?;
             let kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
             sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
 
             let mut peak_rss_bytes: u64 = 0;
             let mut peak_cpu: f32 = 0.0;
             let mut cpu_sum: f64 = 0.0;
-            let mut cpu_samples: usize = 0;
+            let mut sample_count: usize = 0;
 
             while !stop_flag.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -598,40 +617,71 @@ impl ProcessSampler {
                     let cpu = proc_info.cpu_usage();
                     peak_cpu = peak_cpu.max(cpu);
                     cpu_sum += cpu as f64;
-                    cpu_samples += 1;
+                    sample_count += 1;
                 }
             }
 
-            let avg_cpu = if cpu_samples > 0 {
-                cpu_sum / cpu_samples as f64
+            if sample_count == 0 {
+                sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+                if let Some(proc_info) = sys.process(pid) {
+                    peak_rss_bytes = peak_rss_bytes.max(proc_info.memory());
+                    let cpu = proc_info.cpu_usage();
+                    peak_cpu = peak_cpu.max(cpu);
+                    cpu_sum += cpu as f64;
+                    sample_count += 1;
+                }
+            }
+
+            let avg_cpu_pct = if sample_count > 0 {
+                cpu_sum / sample_count as f64
             } else {
                 0.0
             };
-            (
-                peak_rss_bytes as f64 / (1024.0 * 1024.0),
-                avg_cpu,
-                peak_cpu as f64,
+            validate_resource_sample(
+                Ok(ResourceSample {
+                    peak_rss_mib: peak_rss_bytes as f64 / (1024.0 * 1024.0),
+                    avg_cpu_pct,
+                    peak_cpu_pct: peak_cpu as f64,
+                    sample_count,
+                }),
+                pid_u32,
             )
         });
-        Self { stop, handle }
+        Self {
+            pid_u32,
+            stop,
+            handle,
+        }
     }
 
-    async fn finish(self) -> (f64, f64, f64) {
+    async fn finish(self) -> anyhow::Result<ResourceSample> {
         self.stop.store(true, Ordering::Relaxed);
-        self.handle.await.unwrap_or((0.0, 0.0, 0.0))
+        let res = self.handle.await.with_context(|| {
+            format!("process sampler task join failed for pid {}", self.pid_u32)
+        })?;
+        validate_resource_sample(res, self.pid_u32)
     }
 }
 
-fn sample_rss_mib(pid_u32: u32) -> f64 {
+async fn finish_sampler(sampler: ProcessSampler) -> (ResourceSample, Option<String>) {
+    match sampler.finish().await {
+        Ok(sample) => (sample, None),
+        Err(err) => (
+            ResourceSample::default(),
+            Some(format!("resource sampler failed: {err:#}")),
+        ),
+    }
+}
+
+fn sample_rss_mib(pid_u32: u32) -> anyhow::Result<f64> {
     let pid = Pid::from_u32(pid_u32);
-    let Ok(mut sys) = System::new() else {
-        return 0.0;
-    };
+    let mut sys = System::new().map_err(|e| anyhow::anyhow!("sysinfo System::new failed: {e}"))?;
     let kind = ProcessRefreshKind::nothing().with_memory();
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-    sys.process(pid)
-        .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0)
+    let proc_info = sys
+        .process(pid)
+        .with_context(|| format!("process {pid_u32} not found for RSS sample"))?;
+    Ok(proc_info.memory() as f64 / (1024.0 * 1024.0))
 }
 
 async fn warmup_binary(bin_path: &Path, label: &str) -> anyhow::Result<()> {
@@ -891,7 +941,7 @@ async fn stream_range_and_measure(
     start: usize,
     end: usize,
     verify_pattern: bool,
-) -> anyhow::Result<(f64, usize, bool)> {
+) -> anyhow::Result<(f64, usize, bool, Option<f64>)> {
     let t0 = Instant::now();
     let mut resp = client
         .get(url)
@@ -905,6 +955,7 @@ async fn stream_range_and_measure(
     }
 
     let mut ttfb_ms: Option<f64> = None;
+    let mut one_mib_ms: Option<f64> = None;
     let mut total_read = 0usize;
     let expected_len = end - start + 1;
     let mut verified = true;
@@ -931,6 +982,9 @@ async fn stream_range_and_measure(
             }
         }
         total_read += chunk.len();
+        if one_mib_ms.is_none() && total_read >= 1024 * 1024 {
+            one_mib_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     if total_read != expected_len {
@@ -941,6 +995,7 @@ async fn stream_range_and_measure(
         ttfb_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0),
         total_read,
         verified,
+        one_mib_ms,
     ))
 }
 
@@ -977,7 +1032,7 @@ async fn bench_synthetic_streaming(
     // 1. Sequential 128 MiB streaming (2x 64 MiB cache window)
     let stream_bytes = SYNTH_READ_LIMIT_BYTES.min(total_bytes);
     let t_stream = Instant::now();
-    let (play_ttfb_ms, read_len, seq_ok) =
+    let (play_ttfb_ms, read_len, seq_ok, _) =
         stream_range_and_measure(client, &stream_url, 0, stream_bytes - 1, true).await?;
     let stream_secs = t_stream.elapsed().as_secs_f64();
     let sustained_mbps = (read_len as f64 / (1024.0 * 1024.0)) / stream_secs.max(1e-6);
@@ -991,7 +1046,7 @@ async fn bench_synthetic_streaming(
         let pct = ((i * 37 + 13) % 97) as f64 / 100.0;
         let offset = ((total_bytes - SEEK_CHUNK_BYTES) as f64 * pct) as usize;
         let end = offset + SEEK_CHUNK_BYTES - 1;
-        let (ttfb, got_len, ok) =
+        let (ttfb, got_len, ok, _) =
             stream_range_and_measure(client, &stream_url, offset, end, true).await?;
         if got_len != SEEK_CHUNK_BYTES || !ok {
             all_ok = false;
@@ -999,7 +1054,9 @@ async fn bench_synthetic_streaming(
         seek_ttfbs.push(ttfb);
     }
 
-    let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct) = sampler.finish().await;
+    let sample = sampler.finish().await?;
+    let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct) =
+        (sample.peak_rss_mib, sample.avg_cpu_pct, sample.peak_cpu_pct);
 
     // Clean up torrent from server before next iteration
     let _ = client
@@ -1075,11 +1132,15 @@ async fn bench_real_magnet(
             Ok(v) => match v.get("hash").and_then(|h| h.as_str()) {
                 Some(h) => h.to_owned(),
                 None => {
-                    let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+                    let (sample, sampler_err) = finish_sampler(sampler).await;
+                    let note = match sampler_err {
+                        Some(err) => format!("add response missing hash; {err}"),
+                        None => "add response missing hash".to_owned(),
+                    };
                     return RealMagnetPerf {
                         attempted: true,
                         ok: false,
-                        note: "add response missing hash".to_owned(),
+                        note,
                         resolve_ms: None,
                         file_size_mib: None,
                         play_ttfb_ms: None,
@@ -1087,17 +1148,21 @@ async fn bench_real_magnet(
                         seek_avg_ttfb_ms: None,
                         peers_play: None,
                         peers_end: None,
-                        peak_rss_mib,
-                        avg_cpu_pct,
+                        peak_rss_mib: sample.peak_rss_mib,
+                        avg_cpu_pct: sample.avg_cpu_pct,
                     };
                 }
             },
             Err(err) => {
-                let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+                let (sample, sampler_err) = finish_sampler(sampler).await;
+                let note = match sampler_err {
+                    Some(s_err) => format!("invalid add JSON: {err}; {s_err}"),
+                    None => format!("invalid add JSON: {err}"),
+                };
                 return RealMagnetPerf {
                     attempted: true,
                     ok: false,
-                    note: format!("invalid add JSON: {err}"),
+                    note,
                     resolve_ms: None,
                     file_size_mib: None,
                     play_ttfb_ms: None,
@@ -1105,18 +1170,22 @@ async fn bench_real_magnet(
                     seek_avg_ttfb_ms: None,
                     peers_play: None,
                     peers_end: None,
-                    peak_rss_mib,
-                    avg_cpu_pct,
+                    peak_rss_mib: sample.peak_rss_mib,
+                    avg_cpu_pct: sample.avg_cpu_pct,
                 };
             }
         },
         Ok(resp) => {
             let st = resp.status();
-            let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+            let (sample, sampler_err) = finish_sampler(sampler).await;
+            let note = match sampler_err {
+                Some(s_err) => format!("add HTTP {st}; {s_err}"),
+                None => format!("add HTTP {st}"),
+            };
             return RealMagnetPerf {
                 attempted: true,
                 ok: false,
-                note: format!("add HTTP {st}"),
+                note,
                 resolve_ms: None,
                 file_size_mib: None,
                 play_ttfb_ms: None,
@@ -1124,16 +1193,20 @@ async fn bench_real_magnet(
                 seek_avg_ttfb_ms: None,
                 peers_play: None,
                 peers_end: None,
-                peak_rss_mib,
-                avg_cpu_pct,
+                peak_rss_mib: sample.peak_rss_mib,
+                avg_cpu_pct: sample.avg_cpu_pct,
             };
         }
         Err(err) => {
-            let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+            let (sample, sampler_err) = finish_sampler(sampler).await;
+            let note = match sampler_err {
+                Some(s_err) => format!("add failed: {err}; {s_err}"),
+                None => format!("add failed: {err}"),
+            };
             return RealMagnetPerf {
                 attempted: true,
                 ok: false,
-                note: format!("add failed: {err}"),
+                note,
                 resolve_ms: None,
                 file_size_mib: None,
                 play_ttfb_ms: None,
@@ -1141,8 +1214,8 @@ async fn bench_real_magnet(
                 seek_avg_ttfb_ms: None,
                 peers_play: None,
                 peers_end: None,
-                peak_rss_mib,
-                avg_cpu_pct,
+                peak_rss_mib: sample.peak_rss_mib,
+                avg_cpu_pct: sample.avg_cpu_pct,
             };
         }
     };
@@ -1181,16 +1254,20 @@ async fn bench_real_magnet(
     }
 
     let Some((file_id, file_len, _file_path)) = target_file else {
-        let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+        let (sample, sampler_err) = finish_sampler(sampler).await;
         let _ = client
             .post(format!("{base_url}/torrents"))
             .json(&json!({ "action": "rem", "hash": hash }))
             .send()
             .await;
+        let note = match sampler_err {
+            Some(s_err) => format!("metadata resolve timed out after {timeout_secs}s; {s_err}"),
+            None => format!("metadata resolve timed out after {timeout_secs}s"),
+        };
         return RealMagnetPerf {
             attempted: true,
             ok: false,
-            note: format!("metadata resolve timed out after {timeout_secs}s"),
+            note,
             resolve_ms: None,
             file_size_mib: None,
             play_ttfb_ms: None,
@@ -1198,8 +1275,8 @@ async fn bench_real_magnet(
             seek_avg_ttfb_ms: None,
             peers_play: None,
             peers_end: None,
-            peak_rss_mib,
-            avg_cpu_pct,
+            peak_rss_mib: sample.peak_rss_mib,
+            avg_cpu_pct: sample.avg_cpu_pct,
         };
     };
 
@@ -1218,21 +1295,25 @@ async fn bench_real_magnet(
 
     let peers_play = query_swarm_peers(client, base_url, &hash).await;
     let (play_ttfb_ms, burst_mbps) = match burst_res {
-        Ok(Ok((ttfb, got, _))) if got > 0 => {
+        Ok(Ok((ttfb, got, _, _))) if got > 0 => {
             let secs = t_burst.elapsed().as_secs_f64().max(1e-6);
             (ttfb, (got as f64 / (1024.0 * 1024.0)) / secs)
         }
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
-            let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+            let (sample, sampler_err) = finish_sampler(sampler).await;
             let _ = client
                 .post(format!("{base_url}/torrents"))
                 .json(&json!({ "action": "rem", "hash": hash }))
                 .send()
                 .await;
+            let note = match sampler_err {
+                Some(s_err) => format!("stream play timed out or failed; {s_err}"),
+                None => "stream play timed out or failed".to_owned(),
+            };
             return RealMagnetPerf {
                 attempted: true,
                 ok: false,
-                note: "stream play timed out or failed".to_owned(),
+                note,
                 resolve_ms: Some(resolve_ms),
                 file_size_mib: Some(file_size_mib),
                 play_ttfb_ms: None,
@@ -1240,8 +1321,8 @@ async fn bench_real_magnet(
                 seek_avg_ttfb_ms: None,
                 peers_play,
                 peers_end: None,
-                peak_rss_mib,
-                avg_cpu_pct,
+                peak_rss_mib: sample.peak_rss_mib,
+                avg_cpu_pct: sample.avg_cpu_pct,
             };
         }
     };
@@ -1252,7 +1333,7 @@ async fn bench_real_magnet(
         let max_off = (file_len as usize).saturating_sub(SEEK_CHUNK_BYTES);
         let offset = (max_off as f64 * pct) as usize;
         let end = (offset + SEEK_CHUNK_BYTES - 1).min(file_len as usize - 1);
-        if let Ok(Ok((ttfb, _, _))) = tokio::time::timeout(
+        if let Ok(Ok((ttfb, _, _, _))) = tokio::time::timeout(
             timeout,
             stream_range_and_measure(client, &stream_url, offset, end, false),
         )
@@ -1269,17 +1350,21 @@ async fn bench_real_magnet(
         None
     };
 
-    let (peak_rss_mib, avg_cpu_pct, _) = sampler.finish().await;
+    let (sample, sampler_err) = finish_sampler(sampler).await;
     let _ = client
         .post(format!("{base_url}/torrents"))
         .json(&json!({ "action": "rem", "hash": hash }))
         .send()
         .await;
+    let (ok, note) = match sampler_err {
+        Some(s_err) => (false, format!("{}/5 seeks OK; {s_err}", seek_ttfbs.len())),
+        None => (true, format!("{}/5 seeks OK", seek_ttfbs.len())),
+    };
 
     RealMagnetPerf {
         attempted: true,
-        ok: true,
-        note: format!("{}/5 seeks OK", seek_ttfbs.len()),
+        ok,
+        note,
         resolve_ms: Some(resolve_ms),
         file_size_mib: Some(file_size_mib),
         play_ttfb_ms: Some(play_ttfb_ms),
@@ -1287,8 +1372,8 @@ async fn bench_real_magnet(
         seek_avg_ttfb_ms,
         peers_play,
         peers_end,
-        peak_rss_mib,
-        avg_cpu_pct,
+        peak_rss_mib: sample.peak_rss_mib,
+        avg_cpu_pct: sample.avg_cpu_pct,
     }
 }
 
@@ -1438,6 +1523,33 @@ fn build_swarm_profiles(seed: u64, num_pieces: usize) -> Vec<PeerProfile> {
     profiles
 }
 
+struct BandwidthPacer {
+    next_deadline: Instant,
+    bw_cap_bps: u64,
+    max_burst: Duration,
+}
+
+impl BandwidthPacer {
+    fn new(now: Instant, bw_cap_bps: u64, max_burst: Duration) -> Self {
+        Self {
+            next_deadline: now,
+            bw_cap_bps,
+            max_burst,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, bytes: usize) -> Duration {
+        if self.bw_cap_bps == 0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let floor = now.checked_sub(self.max_burst).unwrap_or(now);
+        let base = self.next_deadline.max(floor);
+        let wait = base.saturating_duration_since(now);
+        self.next_deadline = base + Duration::from_secs_f64(bytes as f64 / self.bw_cap_bps as f64);
+        wait
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_swarm_connection(
     mut stream: TcpStream,
@@ -1512,7 +1624,11 @@ async fn serve_swarm_connection(
     let mut pending: VecDeque<(usize, usize, usize)> = VecDeque::new();
     let mut rx_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut tmp = [0u8; 8192];
-    let mut sent_payload: u64 = 0;
+    let mut pacer = BandwidthPacer::new(
+        Instant::now(),
+        profile.bw_cap_bps,
+        Duration::from_millis(50),
+    );
     let mut idle = true;
 
     loop {
@@ -1606,15 +1722,9 @@ async fn serve_swarm_connection(
                         tokio::time::sleep(Duration::from_millis(profile.rtt_ms as u64)).await;
                     }
                     idle = false;
-                    if profile.bw_cap_bps > 0 {
-                        let target = conn_start
-                            + Duration::from_secs_f64(
-                                sent_payload as f64 / profile.bw_cap_bps as f64,
-                            );
-                        let now = Instant::now();
-                        if target > now {
-                            tokio::time::sleep(target - now).await;
-                        }
+                    let wait = pacer.advance(Instant::now(), req_len + 9);
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
                     }
                     let frame_len = (9 + req_len) as u32;
                     let mut frame = vec![0u8; 13 + req_len];
@@ -1626,7 +1736,6 @@ async fn serve_swarm_connection(
                     if stream.write_all(&frame).await.is_err() {
                         return;
                     }
-                    sent_payload += (req_len + 9) as u64;
                 }
             }
         }
@@ -1654,6 +1763,33 @@ async fn serve_swarm_connection(
     }
 }
 
+struct DialGroup {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    dial_handles_ref: Arc<std::sync::Mutex<Vec<(usize, tokio::task::AbortHandle)>>>,
+}
+
+impl DialGroup {
+    async fn shutdown(mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+        if let Ok(mut v) = self.dial_handles_ref.lock() {
+            v.clear();
+        }
+    }
+}
+
+impl Drop for DialGroup {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
 struct SwarmCtx {
     torrent_bytes: Bytes,
     info_hash: [u8; 20],
@@ -1662,14 +1798,18 @@ struct SwarmCtx {
     profiles: Vec<PeerProfile>,
     // (profile index is fast_seed) abort handles of live dial tasks, for churn phase
     dial_handles: Arc<std::sync::Mutex<Vec<(usize, tokio::task::AbortHandle)>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    tracker_port: u16,
+    tracker_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    tracker_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SwarmCtx {
     /// Proactively dial the server's BT port from every swarm peer (plain BEP-3
     /// handshake written first, the same trick the synthetic suite uses so
-    /// anacrolix accepts unencrypted peers). Returns handles to stop dialing.
-    fn dial_all(&self, bt_port: u16) -> Vec<tokio::task::AbortHandle> {
-        let mut handles = Vec::with_capacity(self.profiles.len());
+    /// anacrolix accepts unencrypted peers). Returns owned `DialGroup`.
+    fn dial_all(&self, bt_port: u16) -> DialGroup {
+        let mut tasks = Vec::with_capacity(self.profiles.len());
         for (idx, profile) in self.profiles.iter().enumerate() {
             let profile = profile.clone();
             let info_hash = self.info_hash;
@@ -1712,11 +1852,23 @@ impl SwarmCtx {
             });
             let abort = h.abort_handle();
             if let Ok(mut v) = dial_handles.lock() {
-                v.push((idx, abort.clone()));
+                v.push((idx, abort));
             }
-            handles.push(abort);
+            tasks.push(h);
         }
-        handles
+        DialGroup {
+            tasks,
+            dial_handles_ref: Arc::clone(&self.dial_handles),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.tracker_shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.tracker_task.take() {
+            let _ = task.await;
+        }
     }
 
     fn kill_fastest_two(&self) {
@@ -1735,9 +1887,19 @@ impl SwarmCtx {
     }
 }
 
-async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
-    let size_bytes: usize = 4 * 1024 * 1024 * 1024;
-    let piece_len: usize = 4 * 1024 * 1024;
+impl Drop for SwarmCtx {
+    fn drop(&mut self) {
+        if let Some(task) = self.tracker_task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn start_swarm_with_size(
+    seed: u64,
+    size_bytes: usize,
+    piece_len: usize,
+) -> anyhow::Result<SwarmCtx> {
     let num_pieces = size_bytes.div_ceil(piece_len);
     let profiles = build_swarm_profiles(seed, num_pieces);
 
@@ -1751,8 +1913,13 @@ async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
         .with_state(TrackerState {
             peer_compact: Vec::new(),
         });
-    tokio::spawn(async move {
-        let _ = axum::serve(tracker_listener, tracker_app).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let tracker_task = tokio::spawn(async move {
+        let _ = axum::serve(tracker_listener, tracker_app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
     let announce_url = format!("http://127.0.0.1:{tracker_port}/announce");
 
@@ -1766,7 +1933,14 @@ async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
         piece_len,
         profiles,
         dial_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+        tracker_port,
+        tracker_shutdown: Some(shutdown_tx),
+        tracker_task: Some(tracker_task),
     })
+}
+
+async fn start_swarm(seed: u64) -> anyhow::Result<SwarmCtx> {
+    start_swarm_with_size(seed, 4 * 1024 * 1024 * 1024, 4 * 1024 * 1024).await
 }
 
 fn configure_swarm_settings_body(cache_bytes: i64, preload_pct: i64, conn_limit: i64) -> Value {
@@ -1842,6 +2016,13 @@ async fn configure_swarm_settings_with_conn_limit(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacedEndReason {
+    BudgetElapsed,
+    ChunkTimeout,
+    EarlyEof,
+}
+
 #[allow(dead_code)]
 struct PacedOutcome {
     first_byte_ms: f64,
@@ -1851,6 +2032,20 @@ struct PacedOutcome {
     bytes_read: usize,
     verified: bool,
     recovery_ms: Option<f64>,
+    end_reason: PacedEndReason,
+}
+
+fn paced_outcome_meets_progress(
+    outcome: &PacedOutcome,
+    rate_bps: f64,
+    budget: Duration,
+    require_recovery: bool,
+) -> bool {
+    let min_bytes = (rate_bps * budget.as_secs_f64() * 0.70) as usize;
+    outcome.verified
+        && outcome.end_reason == PacedEndReason::BudgetElapsed
+        && outcome.bytes_read >= min_bytes
+        && (!require_recovery || outcome.recovery_ms.is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1884,17 +2079,37 @@ async fn paced_playback(
     let mut expected_buf: Vec<u8> = Vec::new();
     let mut good_streak = 0usize;
     let mut recovery_ms: Option<f64> = None;
+    let mut end_reason = PacedEndReason::BudgetElapsed;
 
     loop {
         let remaining = budget.saturating_sub(t0.elapsed());
         if remaining.is_zero() {
             break;
         }
+        let wait_start = Instant::now();
         let chunk = match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(c))) => c,
-            Ok(Ok(None)) => break,
+            Ok(Ok(None)) => {
+                end_reason = PacedEndReason::EarlyEof;
+                let tail_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+                if tail_ms > 300.0 {
+                    stalls += 1;
+                    stall_total_ms += tail_ms;
+                    stall_max_ms = stall_max_ms.max(tail_ms);
+                }
+                break;
+            }
             Ok(Err(e)) => return Err(e).context("paced playback chunk read"),
-            Err(_) => break,
+            Err(_) => {
+                end_reason = PacedEndReason::ChunkTimeout;
+                let tail_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+                if tail_ms > 300.0 {
+                    stalls += 1;
+                    stall_total_ms += tail_ms;
+                    stall_max_ms = stall_max_ms.max(tail_ms);
+                }
+                break;
+            }
         };
         let now = Instant::now();
         if first_byte_ms.is_none() {
@@ -1935,7 +2150,7 @@ async fn paced_playback(
         read_total += chunk.len();
         prev_arrival = now;
         prev_len = chunk.len();
-        let sched = t0 + Duration::from_secs_f64(read_total as f64 / rate_bps);
+        let sched = (t0 + Duration::from_secs_f64(read_total as f64 / rate_bps)).min(t0 + budget);
         let now2 = Instant::now();
         if sched > now2 {
             tokio::time::sleep(sched - now2).await;
@@ -1950,6 +2165,7 @@ async fn paced_playback(
         bytes_read: read_total,
         verified,
         recovery_ms,
+        end_reason,
     })
 }
 
@@ -1960,6 +2176,7 @@ struct SwarmIterReport {
     play_stalls: usize,
     play_stall_max_ms: f64,
     seek_ttfbs_ms: Vec<f64>,
+    seek_1mib_ms: Vec<f64>,
     seek_4mib_ms: Vec<f64>,
     churn_recovery_ms: Option<f64>,
     churn_stalls: usize,
@@ -1975,6 +2192,9 @@ struct PreloadReport {
     goal_bytes: u64,
     ttfb0_ms: f64,
     ttfb50_ms: f64,
+    peak_rss_mib: f64,
+    avg_cpu_pct: f64,
+    peak_cpu_pct: f64,
     verified: bool,
 }
 
@@ -2031,7 +2251,8 @@ async fn run_swarm_preload_phase(
             "bench_swarm.mkv",
         )
         .await?;
-        let _dial_handles = swarm.dial_all(bt_port);
+        let dial_group = swarm.dial_all(bt_port);
+        let sampler = ProcessSampler::start(child.pid());
         let stream_url =
             format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
         let preload_url =
@@ -2075,11 +2296,11 @@ async fn run_swarm_preload_phase(
             bail!("preload never reported a goal size");
         }
         let preload_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (ttfb0_ms, len0, ok0) =
+        let (ttfb0_ms, len0, ok0, _) =
             stream_range_and_measure(client, &stream_url, 0, 256 * 1024 - 1, true).await?;
         let half = swarm.size_bytes / 2;
         let aligned_half = half - (half % swarm.piece_len);
-        let (ttfb50_ms, len50, ok50) = stream_range_and_measure(
+        let (ttfb50_ms, len50, ok50, _) = stream_range_and_measure(
             client,
             &stream_url,
             aligned_half,
@@ -2087,11 +2308,16 @@ async fn run_swarm_preload_phase(
             true,
         )
         .await?;
+        let sample = sampler.finish().await?;
+        dial_group.shutdown().await;
         Ok::<PreloadReport, anyhow::Error>(PreloadReport {
             preload_ms,
             goal_bytes,
             ttfb0_ms,
             ttfb50_ms,
+            peak_rss_mib: sample.peak_rss_mib,
+            avg_cpu_pct: sample.avg_cpu_pct,
+            peak_cpu_pct: sample.peak_cpu_pct,
             verified: ok0 && ok50 && len0 == 256 * 1024 && len50 == 256 * 1024 && complete,
         })
     }
@@ -2124,59 +2350,58 @@ async fn run_swarm_tv_iteration(
         .await?;
         let stream_url =
             format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
-        let _dial_handles = swarm.dial_all(bt_port);
+        let dial_group = swarm.dial_all(bt_port);
         eprintln!("  [swarm-tv] upload done hash={hash}, dialed swarm peers");
         let sampler = ProcessSampler::start(child.pid());
 
         // Phase A: cold TTFB + first 4 MiB
         let t_a = Instant::now();
-        let (cold_ttfb_ms, _len_a, ok_a) =
+        let (cold_ttfb_ms, _len_a, ok_a, _) =
             stream_range_and_measure(client, &stream_url, 0, swarm.piece_len - 1, true).await?;
         let cold_4mib_ms = t_a.elapsed().as_secs_f64() * 1000.0;
         eprintln!("  [swarm-tv] phase A done ttfb={cold_ttfb_ms:.0}ms 4mib={cold_4mib_ms:.0}ms");
 
         // Phase B: paced playback at 25 Mbit/s
         let rate_bps = 25.0 * 1024.0 * 1024.0 / 8.0;
-        let played = paced_playback(
-            client,
-            &stream_url,
-            0,
-            rate_bps,
-            Duration::from_secs(playback_secs),
-            None,
-        )
-        .await?;
+        let play_budget = Duration::from_secs(playback_secs);
+        let played = paced_playback(client, &stream_url, 0, rate_bps, play_budget, None).await?;
+        let play_ok = paced_outcome_meets_progress(&played, rate_bps, play_budget, false);
 
         // Phase C: seeded seeks (10/35/55/80/95%), 4 MiB each
         let mut seek_ttfbs = Vec::new();
+        let mut seek_1mib = Vec::new();
         let mut seek_4mib = Vec::new();
-        let mut verified = ok_a && played.verified;
+        let mut verified = ok_a && play_ok;
         for pct in [10usize, 35, 55, 80, 95] {
             let off = swarm.size_bytes * pct / 100;
             let off = off - (off % swarm.piece_len);
             let t_s = Instant::now();
-            let (ttfb, got, ok) =
+            let (ttfb, got, ok, one_mib) =
                 stream_range_and_measure(client, &stream_url, off, off + swarm.piece_len - 1, true)
                     .await?;
             seek_ttfbs.push(ttfb);
+            if let Some(m) = one_mib {
+                seek_1mib.push(m);
+            }
             seek_4mib.push(t_s.elapsed().as_secs_f64() * 1000.0);
             verified = verified && ok && got == swarm.piece_len;
         }
 
-        // Phase E: churn â€” kill the two fastest seeders mid-playback
+        // Phase E: churn — kill the two fastest seeders mid-playback
         let kill_mark: Arc<std::sync::Mutex<Option<Instant>>> =
             Arc::new(std::sync::Mutex::new(None));
         let kill_mark_c = Arc::clone(&kill_mark);
         let play_url = stream_url.clone();
         let client_c = client.clone();
         let half_offset = swarm.size_bytes / 2;
+        let churn_budget = Duration::from_secs(25);
         let churn_handle = tokio::spawn(async move {
             paced_playback(
                 &client_c,
                 &play_url,
                 half_offset,
                 rate_bps,
-                Duration::from_secs(25),
+                churn_budget,
                 Some(kill_mark_c),
             )
             .await
@@ -2187,8 +2412,10 @@ async fn run_swarm_tv_iteration(
             *guard = Some(Instant::now());
         }
         swarm.kill_fastest_two();
-        let churn = churn_handle.await.ok().and_then(Result::ok);
-        let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct) = sampler.finish().await;
+        let churn = churn_handle.await.context("churn playback join")??;
+        let churn_ok = paced_outcome_meets_progress(&churn, rate_bps, churn_budget, true);
+        let sample = sampler.finish().await?;
+        dial_group.shutdown().await;
 
         Ok::<SwarmIterReport, anyhow::Error>(SwarmIterReport {
             cold_ttfb_ms,
@@ -2196,16 +2423,14 @@ async fn run_swarm_tv_iteration(
             play_stalls: played.stalls,
             play_stall_max_ms: played.stall_max_ms,
             seek_ttfbs_ms: seek_ttfbs,
+            seek_1mib_ms: seek_1mib,
             seek_4mib_ms: seek_4mib,
-            churn_recovery_ms: churn.as_ref().and_then(|c| c.recovery_ms),
-            churn_stalls: churn.as_ref().map_or(0, |c| c.stalls),
-            peak_rss_mib,
-            avg_cpu_pct,
-            peak_cpu_pct,
-            verified: verified
-                && churn
-                    .as_ref()
-                    .is_some_and(|c| c.verified && c.bytes_read > 0),
+            churn_recovery_ms: churn.recovery_ms,
+            churn_stalls: churn.stalls,
+            peak_rss_mib: sample.peak_rss_mib,
+            avg_cpu_pct: sample.avg_cpu_pct,
+            peak_cpu_pct: sample.peak_cpu_pct,
+            verified: verified && churn_ok,
         })
     }
     .await;
@@ -2256,7 +2481,7 @@ async fn run_swarm_pause_phase(
         .await?;
         let stream_url =
             format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
-        let _dial_handles = swarm.dial_all(bt_port);
+        let dial_group = swarm.dial_all(bt_port);
         eprintln!("  [swarm-pause] upload done hash={hash}, dialed swarm peers");
 
         // 1. Open Reader A at offset 0%, read 4 MiB (verify byte-exact), then stop reading.
@@ -2375,6 +2600,7 @@ async fn run_swarm_pause_phase(
         }
         let resume_4mib_ms = t_resume.elapsed().as_secs_f64() * 1000.0;
         drop(resp_a);
+        dial_group.shutdown().await;
 
         Ok::<PauseTestReport, anyhow::Error>(PauseTestReport {
             readers_after_65s,
@@ -2479,8 +2705,11 @@ async fn run_swarm_preempt_phase(
             piece_len: base_swarm.piece_len,
             profiles,
             dial_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tracker_port: 0,
+            tracker_shutdown: None,
+            tracker_task: None,
         };
-        let _dial_handles = preempt_swarm.dial_all(bt_port);
+        let dial_group = preempt_swarm.dial_all(bt_port);
         let t_start = Instant::now();
         eprintln!(
             "  [swarm-preempt] upload done hash={hash}, 8 slow-drip seeders active, 4 fast seeders join at +65s"
@@ -2561,7 +2790,7 @@ async fn run_swarm_preempt_phase(
             let off = preempt_swarm.size_bytes * pct / 100;
             let off = off - (off % preempt_swarm.piece_len);
             let t_s = Instant::now();
-            let (_ttfb, got, ok) = stream_range_and_measure(
+            let (_ttfb, got, ok, _) = stream_range_and_measure(
                 &preempt_client,
                 &stream_url,
                 off,
@@ -2573,6 +2802,7 @@ async fn run_swarm_preempt_phase(
             verified = verified && ok && got == preempt_swarm.piece_len;
         }
         let seek_4mib_median_ms = median_of(seek_4mib);
+        dial_group.shutdown().await;
 
         Ok::<PreemptTestReport, anyhow::Error>(PreemptTestReport {
             play_stalls: fast_play.stalls,
@@ -2630,7 +2860,7 @@ async fn run_suite_for_binary(
 
     configure_server_settings(client, &base_url, true).await?;
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let idle_rss_mib = sample_rss_mib(child.pid());
+    let idle_rss_mib = sample_rss_mib(child.pid())?;
     println!("  Idle RSS: {idle_rss_mib:.2} MiB");
 
     let api = bench_api_throughput(client, &base_url).await?;
@@ -2869,11 +3099,13 @@ async fn run_swarm_for_binary(
             startup_ms = startup;
             child.shutdown_and_wait();
         }
+        swarm.shutdown().await;
     }
 
     let pause_report = if pause_test {
         let swarm = start_swarm(seed).await?;
         let pr = run_swarm_pause_phase(client, bin_path, label, &swarm).await?;
+        swarm.shutdown().await;
         println!(
             "    PAUSE TEST: readers_at_65s={} resume_ttfb={:.0}ms resume_4mib={:.0}ms verified={}",
             pr.readers_after_65s, pr.resume_ttfb_ms, pr.resume_4mib_ms, pr.verified
@@ -2886,6 +3118,7 @@ async fn run_swarm_for_binary(
     let preempt_report = if preempt_test {
         let swarm = start_swarm(seed).await?;
         let pr = run_swarm_preempt_phase(client, bin_path, label, &swarm).await?;
+        swarm.shutdown().await;
         println!(
             "    PREEMPT TEST: stalls={} (max {:.0}ms) seek_4mib_med={:.0}ms max_active_peers={} verified={}",
             pr.play_stalls,
@@ -2993,6 +3226,21 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
             }),
         ),
         (
+            "Seek 1 MiB median (all seeks)",
+            Box::new(|r| {
+                let all: Vec<f64> = r
+                    .tv_iters
+                    .iter()
+                    .flat_map(|i| i.seek_1mib_ms.clone())
+                    .collect();
+                if all.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!("{:.0} ms", median_of(all))
+                }
+            }),
+        ),
+        (
             "Seek 4 MiB median (all seeks)",
             Box::new(|r| {
                 let all: Vec<f64> = r
@@ -3059,6 +3307,33 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
                         "{:.0} / {:.0} ms",
                         median_of(r.tv_preloads.iter().map(|p| p.ttfb0_ms).collect()),
                         median_of(r.tv_preloads.iter().map(|p| p.ttfb50_ms).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Preload Peak RSS (median)",
+            Box::new(|r| {
+                if r.tv_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.1} MiB",
+                        median_of(r.tv_preloads.iter().map(|p| p.peak_rss_mib).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Preload CPU avg / peak (median)",
+            Box::new(|r| {
+                if r.tv_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.1}% / {:.1}%",
+                        median_of(r.tv_preloads.iter().map(|p| p.avg_cpu_pct).collect()),
+                        median_of(r.tv_preloads.iter().map(|p| p.peak_cpu_pct).collect())
                     )
                 }
             }),
@@ -3148,6 +3423,33 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
                         "{:.0} / {:.0} ms",
                         median_of(r.desktop_preloads.iter().map(|p| p.ttfb0_ms).collect()),
                         median_of(r.desktop_preloads.iter().map(|p| p.ttfb50_ms).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Preload Peak RSS (median)",
+            Box::new(|r| {
+                if r.desktop_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.1} MiB",
+                        median_of(r.desktop_preloads.iter().map(|p| p.peak_rss_mib).collect())
+                    )
+                }
+            }),
+        ),
+        (
+            "Preload CPU avg / peak (median)",
+            Box::new(|r| {
+                if r.desktop_preloads.is_empty() {
+                    "N/A".to_owned()
+                } else {
+                    format!(
+                        "{:.1}% / {:.1}%",
+                        median_of(r.desktop_preloads.iter().map(|p| p.avg_cpu_pct).collect()),
+                        median_of(r.desktop_preloads.iter().map(|p| p.peak_cpu_pct).collect())
                     )
                 }
             }),
@@ -3493,4 +3795,229 @@ async fn main() -> anyhow::Result<()> {
     println!("\n{markdown}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paced_playback_counts_terminal_stall_and_fails_progress() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let mut chunk = vec![0u8; 16 * 1024];
+            deterministic_pattern_chunk(0, &mut chunk);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.expect("write hdr");
+            sock.write_all(&chunk).await.expect("write first chunk");
+            // Hold socket open past budget without sending more data.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        torrserver_rs::init_crypto_provider();
+        let client = Client::builder().no_proxy().build().expect("client");
+        let budget = Duration::from_millis(800);
+        let rate_bps = 10.0 * 1024.0 * 1024.0 / 8.0;
+        let outcome = paced_playback(
+            &client,
+            &format!("http://127.0.0.1:{port}/stream"),
+            0,
+            rate_bps,
+            budget,
+            None,
+        )
+        .await
+        .expect("paced_playback ok");
+
+        assert_eq!(outcome.end_reason, PacedEndReason::ChunkTimeout);
+        assert!(outcome.stalls >= 1, "expected terminal stall");
+        assert!(outcome.stall_max_ms >= 300.0);
+        assert!(!paced_outcome_meets_progress(
+            &outcome, rate_bps, budget, false
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn bandwidth_pacer_caps_burst_after_long_idle() {
+        let bw_cap_bps = 10 * 1024 * 1024 / 8; // 10 Mibit/s
+        let mut t = Instant::now();
+        let mut pacer = BandwidthPacer::new(t, bw_cap_bps, Duration::from_millis(50));
+
+        // First chunk is sent immediately without artificial TTFB delay.
+        assert_eq!(pacer.advance(t, 16 * 1024), Duration::ZERO);
+
+        // Jump 4s forward (long idle) and send 256 x 16 KiB = 4 MiB.
+        t += Duration::from_secs(4);
+        let mut total_wait = Duration::ZERO;
+        for _ in 0..256 {
+            let w = pacer.advance(t, 16 * 1024);
+            total_wait += w;
+        }
+        assert!(
+            total_wait >= Duration::from_secs(3),
+            "expected >= 3.0s cumulative wait after idle burst, got {total_wait:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_ctx_and_dial_group_shutdown_release_tracker_port() {
+        let swarm = start_swarm_with_size(42, 64 * 1024, 16 * 1024)
+            .await
+            .expect("start_swarm_with_size");
+        let tracker_port = swarm.tracker_port;
+        let closed_port = free_loopback_port().expect("closed port");
+        let dial_group = swarm.dial_all(closed_port);
+        dial_group.shutdown().await;
+        swarm.shutdown().await;
+
+        let rebound = tokio::net::TcpListener::bind(("127.0.0.1", tracker_port)).await;
+        assert!(
+            rebound.is_ok(),
+            "tracker port {tracker_port} must be released after SwarmCtx::shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_sampler_rejects_vanished_pid_and_init_error() {
+        assert!(validate_resource_sample(Err(anyhow::anyhow!("boom")), 1).is_err());
+
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .expect("spawn short child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short child");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let sampler = ProcessSampler::start(dead_pid);
+        assert!(
+            sampler.finish().await.is_err(),
+            "sampling a vanished PID must fail closed"
+        );
+    }
+
+    async fn exchange_bep3_handshake_and_read_bf_choke(
+        client: &mut TcpStream,
+        info_hash: [u8; 20],
+    ) {
+        let mut hs = [0u8; 68];
+        hs[0] = 19;
+        hs[1..20].copy_from_slice(b"BitTorrent protocol");
+        hs[28..48].copy_from_slice(&info_hash);
+        hs[48..68].copy_from_slice(b"-TS0100-testclient01");
+        client.write_all(&hs).await.expect("write hs");
+        let mut peer_hs = [0u8; 68];
+        client.read_exact(&mut peer_hs).await.expect("read hs");
+        assert_eq!(&peer_hs[28..48], &info_hash);
+
+        // Read Bitfield message.
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.expect("read bf len");
+        let bf_len = u32::from_be_bytes(len_buf) as usize;
+        let mut bf_payload = vec![0u8; bf_len];
+        client
+            .read_exact(&mut bf_payload)
+            .await
+            .expect("read bf payload");
+        assert_eq!(bf_payload[0], 5);
+
+        // Read initial Choke message.
+        let mut choke = [0u8; 5];
+        client.read_exact(&mut choke).await.expect("read choke");
+        assert_eq!(choke, [0, 0, 0, 1, 0]);
+    }
+
+    fn test_swarm_profile(choke_delay: Duration, never_unchoke: bool) -> PeerProfile {
+        PeerProfile {
+            have: vec![true; 4],
+            bw_cap_bps: 0,
+            rtt_ms: 0,
+            choke_delay,
+            never_unchoke,
+            join_delay: Duration::ZERO,
+            die_after: None,
+            dead: false,
+            fast_seed: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_swarm_connection_unchokes_silent_peer_after_choke_delay() {
+        let info_hash = [0x11u8; 20];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            serve_swarm_connection(
+                sock,
+                info_hash,
+                4,
+                64 * 1024,
+                16 * 1024,
+                test_swarm_profile(Duration::from_millis(150), false),
+                false,
+                0,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        exchange_bep3_handshake_and_read_bf_choke(&mut client, info_hash).await;
+        // Send Interested and stay completely silent.
+        client.write_all(&[0, 0, 0, 1, 2]).await.expect("write int");
+
+        let mut unchoke = [0u8; 5];
+        tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut unchoke))
+            .await
+            .expect("unchoke timeout")
+            .expect("read unchoke");
+        assert_eq!(unchoke, [0, 0, 0, 1, 1]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_swarm_connection_never_unchoke_stays_choked() {
+        let info_hash = [0x22u8; 20];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            serve_swarm_connection(
+                sock,
+                info_hash,
+                4,
+                64 * 1024,
+                16 * 1024,
+                test_swarm_profile(Duration::from_millis(50), true),
+                false,
+                1,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        exchange_bep3_handshake_and_read_bf_choke(&mut client, info_hash).await;
+        client.write_all(&[0, 0, 0, 1, 2]).await.expect("write int");
+
+        let mut buf = [0u8; 5];
+        let res =
+            tokio::time::timeout(Duration::from_millis(250), client.read_exact(&mut buf)).await;
+        assert!(res.is_err(), "never_unchoke peer must stay choked");
+        server.abort();
+    }
 }
