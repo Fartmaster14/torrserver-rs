@@ -8,10 +8,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -178,6 +175,7 @@ struct SynthPerf {
     peak_rss_mib: f64,
     avg_cpu_pct: f64,
     peak_cpu_pct: f64,
+    cpu_ms: u64,
     data_verified: bool,
 }
 
@@ -252,6 +250,7 @@ struct SynthSummary {
     peak_rss_mib: MetricStats,
     avg_cpu_pct: MetricStats,
     peak_cpu_pct: MetricStats,
+    cpu_ms: MetricStats,
     all_verified: bool,
     runs: Vec<SynthPerf>,
 }
@@ -276,6 +275,7 @@ impl SynthSummary {
             peak_rss_mib: collect(|r| r.peak_rss_mib),
             avg_cpu_pct: collect(|r| r.avg_cpu_pct),
             peak_cpu_pct: collect(|r| r.peak_cpu_pct),
+            cpu_ms: collect(|r| r.cpu_ms as f64),
             all_verified: runs.iter().all(|r| r.data_verified),
             runs,
         }
@@ -573,6 +573,7 @@ struct ResourceSample {
     peak_rss_mib: f64,
     avg_cpu_pct: f64,
     peak_cpu_pct: f64,
+    cpu_ms: u64,
     sample_count: usize,
 }
 
@@ -589,73 +590,103 @@ fn validate_resource_sample(
 
 struct ProcessSampler {
     pid_u32: u32,
-    stop: Arc<AtomicBool>,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<anyhow::Result<ResourceSample>>,
 }
 
 impl ProcessSampler {
-    fn start(pid_u32: u32) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+    fn start(pid_u32: u32) -> anyhow::Result<Self> {
+        let pid = Pid::from_u32(pid_u32);
+        let mut sys =
+            System::new().map_err(|e| anyhow::anyhow!("sysinfo System::new failed: {e}"))?;
+        let kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+        let Some(base_proc) = sys.process(pid) else {
+            bail!("process {pid_u32} not found at sampler start");
+        };
+        let t0 = Instant::now();
+        let start_acc_ms = base_proc.accumulated_cpu_time();
+        let initial_rss_bytes = base_proc.memory();
+
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
-            let pid = Pid::from_u32(pid_u32);
-            let mut sys =
-                System::new().map_err(|e| anyhow::anyhow!("sysinfo System::new failed: {e}"))?;
-            let kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
-            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+            let mut prev_t = t0;
+            let mut prev_acc_ms = start_acc_ms;
+            let mut end_acc_ms = start_acc_ms;
+            let mut peak_rss_bytes = initial_rss_bytes;
+            let mut peak_cpu_pct: f64 = 0.0;
+            let mut fallback_cpu_sum: f64 = 0.0;
+            let mut fallback_samples: usize = 0;
+            let mut sample_count: usize = 1;
 
-            let mut peak_rss_bytes: u64 = 0;
-            let mut peak_cpu: f32 = 0.0;
-            let mut cpu_sum: f64 = 0.0;
-            let mut sample_count: usize = 0;
-
-            while !stop_flag.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut sample_once = |sys: &mut System| {
                 sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
                 if let Some(proc_info) = sys.process(pid) {
                     peak_rss_bytes = peak_rss_bytes.max(proc_info.memory());
-                    let cpu = proc_info.cpu_usage();
-                    peak_cpu = peak_cpu.max(cpu);
-                    cpu_sum += cpu as f64;
+                    let now = Instant::now();
+                    let acc_ms = proc_info.accumulated_cpu_time();
+                    let dt_ms = now.duration_since(prev_t).as_secs_f64() * 1000.0;
+                    let d_cpu = acc_ms.saturating_sub(prev_acc_ms) as f64;
+                    if dt_ms >= 1.0 && d_cpu > 0.0 {
+                        peak_cpu_pct = peak_cpu_pct.max((d_cpu / dt_ms) * 100.0);
+                    }
+                    let inst_cpu = proc_info.cpu_usage() as f64;
+                    if acc_ms == start_acc_ms {
+                        peak_cpu_pct = peak_cpu_pct.max(inst_cpu);
+                    }
+                    fallback_cpu_sum += inst_cpu;
+                    fallback_samples += 1;
+                    prev_t = now;
+                    prev_acc_ms = acc_ms;
+                    end_acc_ms = acc_ms;
                     sample_count += 1;
                 }
-            }
+            };
 
-            if sample_count == 0 {
-                sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-                if let Some(proc_info) = sys.process(pid) {
-                    peak_rss_bytes = peak_rss_bytes.max(proc_info.memory());
-                    let cpu = proc_info.cpu_usage();
-                    peak_cpu = peak_cpu.max(cpu);
-                    cpu_sum += cpu as f64;
-                    sample_count += 1;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        sample_once(&mut sys);
+                    }
                 }
             }
+            // Mandatory final refresh immediately after stop_rx fires.
+            sample_once(&mut sys);
 
-            let avg_cpu_pct = if sample_count > 0 {
-                cpu_sum / sample_count as f64
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let cpu_ms = end_acc_ms.saturating_sub(start_acc_ms);
+            let avg_cpu_pct = if cpu_ms > 0 {
+                (cpu_ms as f64 / wall_ms.max(1.0)) * 100.0
+            } else if fallback_samples > 0 {
+                fallback_cpu_sum / fallback_samples as f64
             } else {
                 0.0
             };
+            peak_cpu_pct = peak_cpu_pct.max(avg_cpu_pct);
+
             validate_resource_sample(
                 Ok(ResourceSample {
                     peak_rss_mib: peak_rss_bytes as f64 / (1024.0 * 1024.0),
                     avg_cpu_pct,
-                    peak_cpu_pct: peak_cpu as f64,
+                    peak_cpu_pct,
+                    cpu_ms,
                     sample_count,
                 }),
                 pid_u32,
             )
         });
-        Self {
+        Ok(Self {
             pid_u32,
-            stop,
+            stop_tx: Some(stop_tx),
             handle,
-        }
+        })
     }
 
-    async fn finish(self) -> anyhow::Result<ResourceSample> {
-        self.stop.store(true, Ordering::Relaxed);
+    async fn finish(mut self) -> anyhow::Result<ResourceSample> {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
         let res = self.handle.await.with_context(|| {
             format!("process sampler task join failed for pid {}", self.pid_u32)
         })?;
@@ -663,9 +694,17 @@ impl ProcessSampler {
     }
 }
 
-async fn finish_sampler(sampler: ProcessSampler) -> (ResourceSample, Option<String>) {
-    match sampler.finish().await {
-        Ok(sample) => (sample, None),
+async fn finish_sampler(
+    sampler: anyhow::Result<ProcessSampler>,
+) -> (ResourceSample, Option<String>) {
+    match sampler {
+        Ok(s) => match s.finish().await {
+            Ok(sample) => (sample, None),
+            Err(err) => (
+                ResourceSample::default(),
+                Some(format!("resource sampler failed: {err:#}")),
+            ),
+        },
         Err(err) => (
             ResourceSample::default(),
             Some(format!("resource sampler failed: {err:#}")),
@@ -1027,7 +1066,7 @@ async fn bench_synthetic_streaming(
     });
     let stream_url = format!("{base_url}/stream/{file_name}?link={hash}&index={file_id}&play");
 
-    let sampler = ProcessSampler::start(pid);
+    let sampler = ProcessSampler::start(pid)?;
 
     // 1. Sequential 128 MiB streaming (2x 64 MiB cache window)
     let stream_bytes = SYNTH_READ_LIMIT_BYTES.min(total_bytes);
@@ -1055,8 +1094,12 @@ async fn bench_synthetic_streaming(
     }
 
     let sample = sampler.finish().await?;
-    let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct) =
-        (sample.peak_rss_mib, sample.avg_cpu_pct, sample.peak_cpu_pct);
+    let (peak_rss_mib, avg_cpu_pct, peak_cpu_pct, cpu_ms) = (
+        sample.peak_rss_mib,
+        sample.avg_cpu_pct,
+        sample.peak_cpu_pct,
+        sample.cpu_ms,
+    );
 
     // Clean up torrent from server before next iteration
     let _ = client
@@ -1082,6 +1125,7 @@ async fn bench_synthetic_streaming(
         peak_rss_mib,
         avg_cpu_pct,
         peak_cpu_pct,
+        cpu_ms,
         data_verified: all_ok,
     })
 }
@@ -2183,6 +2227,7 @@ struct SwarmIterReport {
     peak_rss_mib: f64,
     avg_cpu_pct: f64,
     peak_cpu_pct: f64,
+    cpu_ms: u64,
     verified: bool,
 }
 
@@ -2195,6 +2240,7 @@ struct PreloadReport {
     peak_rss_mib: f64,
     avg_cpu_pct: f64,
     peak_cpu_pct: f64,
+    cpu_ms: u64,
     verified: bool,
 }
 
@@ -2252,7 +2298,7 @@ async fn run_swarm_preload_phase(
         )
         .await?;
         let dial_group = swarm.dial_all(bt_port);
-        let sampler = ProcessSampler::start(child.pid());
+        let sampler = ProcessSampler::start(child.pid())?;
         let stream_url =
             format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
         let preload_url =
@@ -2318,6 +2364,7 @@ async fn run_swarm_preload_phase(
             peak_rss_mib: sample.peak_rss_mib,
             avg_cpu_pct: sample.avg_cpu_pct,
             peak_cpu_pct: sample.peak_cpu_pct,
+            cpu_ms: sample.cpu_ms,
             verified: ok0 && ok50 && len0 == 256 * 1024 && len50 == 256 * 1024 && complete,
         })
     }
@@ -2352,7 +2399,7 @@ async fn run_swarm_tv_iteration(
             format!("{base_url}/stream/bench_swarm.mkv?link={hash}&index={file_id}&play");
         let dial_group = swarm.dial_all(bt_port);
         eprintln!("  [swarm-tv] upload done hash={hash}, dialed swarm peers");
-        let sampler = ProcessSampler::start(child.pid());
+        let sampler = ProcessSampler::start(child.pid())?;
 
         // Phase A: cold TTFB + first 4 MiB
         let t_a = Instant::now();
@@ -2430,6 +2477,7 @@ async fn run_swarm_tv_iteration(
             peak_rss_mib: sample.peak_rss_mib,
             avg_cpu_pct: sample.avg_cpu_pct,
             peak_cpu_pct: sample.peak_cpu_pct,
+            cpu_ms: sample.cpu_ms,
             verified: verified && churn_ok,
         })
     }
@@ -3150,7 +3198,7 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
     let _ = writeln!(md, "# Swarm Benchmark: deterministic multi-peer suite\n");
     let _ = writeln!(
         md,
-        "- **Swarm:** seeded (seed={}), 42 fake BEP-3 peers: 6 fast seeders, 4 mid seeders, 18 partial leechers (30â€“70% contiguous), 4 slow-drip (0.5â€“2 Mbit/s), 4 dead, 2 never-unchoke, 2 late joiners (+20s). TCP only; DHT/PEX disabled; peers proactively dial plain handshakes (tracker empty).",
+        "- **Swarm:** seeded (seed={}), 42 fake BEP-3 peers: 6 fast seeders, 4 mid seeders, 18 partial leechers (30-70% contiguous), 4 slow-drip (0.5-2 Mbit/s), 4 dead, 2 never-unchoke, 2 late joiners (+20s). TCP only; DHT/PEX disabled; peers proactively dial plain handshakes (tracker empty).",
         args.swarm_seed
     );
     let _ = writeln!(
@@ -3325,15 +3373,16 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
             }),
         ),
         (
-            "Preload CPU avg / peak (median)",
+            "Preload CPU avg / peak (CPU ms)",
             Box::new(|r| {
                 if r.tv_preloads.is_empty() {
                     "N/A".to_owned()
                 } else {
                     format!(
-                        "{:.1}% / {:.1}%",
+                        "{:.1}% / {:.1}% ({:.0} ms)",
                         median_of(r.tv_preloads.iter().map(|p| p.avg_cpu_pct).collect()),
-                        median_of(r.tv_preloads.iter().map(|p| p.peak_cpu_pct).collect())
+                        median_of(r.tv_preloads.iter().map(|p| p.peak_cpu_pct).collect()),
+                        median_of(r.tv_preloads.iter().map(|p| p.cpu_ms as f64).collect())
                     )
                 }
             }),
@@ -3348,12 +3397,13 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
             }),
         ),
         (
-            "CPU avg / peak (median)",
+            "CPU avg / peak (CPU ms)",
             Box::new(|r| {
                 format!(
-                    "{:.1}% / {:.1}%",
+                    "{:.1}% / {:.1}% ({:.0} ms)",
                     median_of(r.tv_iters.iter().map(|i| i.avg_cpu_pct).collect()),
                     median_of(r.tv_iters.iter().map(|i| i.peak_cpu_pct).collect()),
+                    median_of(r.tv_iters.iter().map(|i| i.cpu_ms as f64).collect()),
                 )
             }),
         ),
@@ -3441,15 +3491,16 @@ fn render_swarm_markdown(reports: &[SwarmBinaryReport], args: &BenchArgs) -> Str
             }),
         ),
         (
-            "Preload CPU avg / peak (median)",
+            "Preload CPU avg / peak (CPU ms)",
             Box::new(|r| {
                 if r.desktop_preloads.is_empty() {
                     "N/A".to_owned()
                 } else {
                     format!(
-                        "{:.1}% / {:.1}%",
+                        "{:.1}% / {:.1}% ({:.0} ms)",
                         median_of(r.desktop_preloads.iter().map(|p| p.avg_cpu_pct).collect()),
-                        median_of(r.desktop_preloads.iter().map(|p| p.peak_cpu_pct).collect())
+                        median_of(r.desktop_preloads.iter().map(|p| p.peak_cpu_pct).collect()),
+                        median_of(r.desktop_preloads.iter().map(|p| p.cpu_ms as f64).collect())
                     )
                 }
             }),
@@ -3594,11 +3645,13 @@ fn render_markdown(go: &ServerReport, rs: &ServerReport, args: &BenchArgs) -> St
     );
     let _ = writeln!(
         md,
-        "| Streaming + Seeking Avg / Peak CPU | {:.1}% / {:.1}% | {:.1}% / {:.1}% | - |",
+        "| Streaming + Seeking Avg / Peak CPU (CPU ms) | {:.1}% / {:.1}% ({:.0} ms) | {:.1}% / {:.1}% ({:.0} ms) | - |",
         go.synth.avg_cpu_pct.median,
         go.synth.peak_cpu_pct.median,
+        go.synth.cpu_ms.median,
         rs.synth.avg_cpu_pct.median,
-        rs.synth.peak_cpu_pct.median
+        rs.synth.peak_cpu_pct.median,
+        rs.synth.cpu_ms.median
     );
     let _ = writeln!(
         md,
@@ -3903,8 +3956,36 @@ mod tests {
 
         let sampler = ProcessSampler::start(dead_pid);
         assert!(
-            sampler.finish().await.is_err(),
-            "sampling a vanished PID must fail closed"
+            sampler.is_err(),
+            "sampling a vanished PID must fail fast at start"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_sampler_measures_cpu_ms_on_short_busy_loop() {
+        let sampler = ProcessSampler::start(std::process::id()).expect("start sampler");
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut acc = 1u64;
+        while Instant::now() < deadline {
+            acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        std::hint::black_box(acc);
+        let sample = sampler.finish().await.expect("finish sampler");
+        assert!(
+            sample.cpu_ms > 0,
+            "expected cpu_ms > 0 on short busy loop, got {sample:?}"
+        );
+        assert!(
+            sample.avg_cpu_pct > 0.0,
+            "expected avg_cpu_pct > 0.0, got {sample:?}"
+        );
+        assert!(
+            sample.peak_cpu_pct >= sample.avg_cpu_pct,
+            "expected peak_cpu_pct >= avg_cpu_pct, got {sample:?}"
+        );
+        assert!(
+            sample.peak_rss_mib > 0.0,
+            "expected peak_rss_mib > 0.0, got {sample:?}"
         );
     }
 
