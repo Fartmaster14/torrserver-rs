@@ -1651,6 +1651,16 @@ mod tests {
             g.get_pieces_mut().unwrap().mark_piece_hash_ok(p0);
         }
 
+        // Inject completion strictly after evict_pieces drops _locked and before waking downloaders.
+        let hook_live = Arc::clone(&live);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_clone = Arc::clone(&hook_fired);
+        *live.test_on_evict_after_unlock.lock().unwrap() = Some(Box::new(move || {
+            hook_fired_clone.store(true, Ordering::Release);
+            let mut g = hook_live.lock_write("recomplete_during_evict");
+            g.get_pieces_mut().unwrap().mark_piece_hash_ok(p0);
+        }));
+
         let mut stream = handle
             .stream_with_bounds_at(0, 0, 16384, None)
             .await
@@ -1659,22 +1669,14 @@ mod tests {
         let mut read_buf = tokio::io::ReadBuf::new(&mut out);
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        // First read hits simulated eviction, calls evict_pieces, loops back into locked have-check.
-        // Because p0 is now evicted (`have = false`), it must cleanly return Pending with waker registered.
+        // First read hits simulated eviction, calls evict_pieces, hook recompletes p0 before waker
+        // registration, and poll_read loops back through the locked have-check and returns Ready(Ok).
         let poll = std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf);
-        assert!(matches!(poll, Poll::Pending));
+        assert!(hook_fired.load(Ordering::Acquire), "evict hook must fire");
         assert!(
-            !live.lock_read("after_evict").get_pieces().unwrap().chunks().is_piece_have(p0),
-            "p0 must be evicted after simulated miss"
+            matches!(poll, Poll::Ready(Ok(()))),
+            "poll_read must repoll through locked have-check and succeed without hanging, got {poll:?}"
         );
-        // Complete p0 again and verify reading succeeds immediately without hanging.
-        {
-            let mut g = live.lock_write("recomplete");
-            g.get_pieces_mut().unwrap().mark_piece_hash_ok(p0);
-        }
-        let mut read_buf2 = tokio::io::ReadBuf::new(&mut out);
-        let poll2 = std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf2);
-        assert!(matches!(poll2, Poll::Ready(Ok(()))));
-        assert_eq!(read_buf2.filled().len(), 64);
+        assert_eq!(read_buf.filled().len(), 64);
     }
 }

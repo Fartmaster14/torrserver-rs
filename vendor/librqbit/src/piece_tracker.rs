@@ -3397,16 +3397,26 @@ mod tests {
         assert!(tracker.release_pieces_owned_by(b).is_empty());
         assert_eq!(tracker.get_inflight(p0).unwrap().peer, a);
 
-        // Re-add B as owner, then prune: both A and B are returned for cancellation.
-        tracker
-            .shared_head_chunks
-            .get_mut(&p0)
-            .unwrap()
-            .owner_started
-            .insert(b, Instant::now());
+        // Add B and C with B strictly earlier than C, then kill primary owner A.
+        let c = peer(3);
+        let t_b = Instant::now() - Duration::from_millis(50);
+        let t_c = t_b + Duration::from_millis(10);
+        {
+            let shared = tracker.shared_head_chunks.get_mut(&p0).unwrap();
+            shared.owner_started.insert(b, t_b);
+            shared.owner_started.insert(c, t_c);
+        }
+        assert!(tracker.release_pieces_owned_by(a).is_empty());
+        assert_eq!(
+            tracker.get_inflight(p0).unwrap().peer,
+            b,
+            "primary-owner death must reassign to earliest remaining owner"
+        );
+
+        // Prune: all remaining owners (B and C) are returned for cancellation.
         let pruned = tracker.prune_abandoned_inflight(|_, _| false);
         assert_eq!(pruned.len(), 1);
-        assert!(pruned[0].1.contains(&a));
         assert!(pruned[0].1.contains(&b));
+        assert!(pruned[0].1.contains(&c));
     }
 }

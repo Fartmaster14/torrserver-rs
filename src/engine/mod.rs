@@ -685,6 +685,13 @@ struct TorrEngineInner {
     torrents: DashMap<String, Arc<RwLock<ManagedEntry>>>,
     active_streams: Arc<AtomicUsize>,
     poster_semaphore: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    ensure_session_barrier: parking_lot::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl TorrEngine {
@@ -746,6 +753,8 @@ impl TorrEngine {
                 torrents,
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 poster_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+                #[cfg(test)]
+                ensure_session_barrier: parking_lot::Mutex::new(None),
             }),
         })
     }
@@ -1207,6 +1216,14 @@ impl TorrEngine {
                 return Err(err);
             }
         };
+        #[cfg(test)]
+        {
+            let barrier = self.inner.ensure_session_barrier.lock().take();
+            if let Some((entered_tx, release_rx)) = barrier {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+        }
         if self.inner.stopped.load(Ordering::Acquire) {
             sess.stop().await;
             bail!("torrent engine is stopped");
@@ -3349,7 +3366,9 @@ impl TorrEngine {
                         Ok(())
                     }
                 };
-                if let Err(true) = tokio::try_join!(head_fut, tail_fut) {
+                if let Err(true) =
+                    Self::run_preload_segments(head_fut, tail_fut, seg_ctx.stall_timeout).await
+                {
                     read_failed = true;
                 }
             }
@@ -3379,6 +3398,18 @@ impl TorrEngine {
                 entry.preload_cancel = None;
             }
         });
+    }
+
+    async fn run_preload_segments<H, T>(
+        head_fut: H,
+        tail_fut: T,
+        _stall_timeout: Duration,
+    ) -> Result<(), bool>
+    where
+        H: std::future::Future<Output = Result<(), bool>>,
+        T: std::future::Future<Output = Result<(), bool>>,
+    {
+        tokio::try_join!(head_fut, tail_fut).map(|((), ())| ())
     }
 
     /// Saves an active or cached torrent record into `redb`.
@@ -8374,7 +8405,8 @@ mod tests {
             .await
             .expect("add torrent");
         let hash = added.hash.clone();
-        // Drop handle from session, clear DB-persisted info_bytes/size/title in entry to simulate wake refresh.
+        // Drop handle from session, clear size/name while keeping entry.info_bytes so wake refreshes
+        // against the stale empty redb record seeded below.
         {
             let entry_arc = engine.inner.torrents.get(&hash).unwrap().clone();
             let mut e = entry_arc.write();
@@ -8689,5 +8721,124 @@ mod tests {
             .await
             .expect("engine.stop must not block on background tracker refresh");
         assert!(engine.inner.stopped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ensure_session_stopped_after_create_before_publish_returns_err() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_isolated_for_tests(cfg, db, Arc::new(RwLock::new(BTSets::default())))
+                .expect("engine");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *engine.inner.ensure_session_barrier.lock() = Some((entered_tx, release_rx));
+
+        let ensure_engine = engine.clone();
+        let ensure_task = tokio::spawn(async move { ensure_engine.ensure_session().await });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("ensure_session must reach post-create barrier")
+            .expect("entered_tx dropped");
+
+        let stop_engine = engine.clone();
+        let stop_task = tokio::spawn(async move {
+            stop_engine.stop().await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !engine.inner.stopped.load(Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "engine.stop must set stopped flag"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        release_tx.send(()).expect("release barrier");
+        let ensure_res = ensure_task.await.expect("ensure join");
+        assert!(
+            ensure_res.is_err(),
+            "ensure_session must return Err when stopped before publish"
+        );
+        stop_task.await.expect("stop join");
+        assert!(
+            engine.inner.session.read().is_none(),
+            "stopped engine must never publish session"
+        );
+    }
+
+    #[tokio::test]
+    async fn preload_segments_fast_failure_drops_stalled_sibling() {
+        let stall_timeout = Duration::from_secs(30);
+        let head_fut = async { Err::<(), bool>(false) };
+        let tail_fut = async {
+            tokio::time::sleep(stall_timeout).await;
+            Err::<(), bool>(true)
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            TorrEngine::run_preload_segments(head_fut, tail_fut, stall_timeout),
+        )
+        .await
+        .expect("try_join! must drop stalled sibling immediately on fast error");
+        assert_eq!(res, Err(false));
+    }
+
+    #[test]
+    fn new_with_mode_propagates_list_raw_failure() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        db.set_fail_list_raw(true);
+        let err =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), true)
+                .err()
+                .expect("new_with_mode must propagate list_raw failure");
+        assert!(
+            format!("{err:#}").contains("injected list_raw failure"),
+            "unexpected error: {err:#}"
+        );
     }
 }

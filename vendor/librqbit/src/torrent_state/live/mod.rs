@@ -213,6 +213,19 @@ fn write_chunk_and_mark(
         };
     }
 
+    #[cfg(test)]
+    {
+        let barrier = state
+            .test_write_chunk_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((entered_tx, release_rx)) = barrier {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
+    }
+
     let (completion, notify_dirty) = {
         let mut g = state.lock_write("mark_chunk_downloaded");
         let pt = g.get_pieces_mut()?;
@@ -620,6 +633,12 @@ pub struct TorrentStateLive {
     pub(crate) files: FileStorage,
 
     pub(crate) per_piece_locks: Vec<RwLock<()>>,
+    #[cfg(test)]
+    pub(crate) test_on_evict_after_unlock:
+        std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    #[cfg(test)]
+    test_write_chunk_barrier:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 
     stats: AtomicStats,
     lengths: Lengths,
@@ -754,6 +773,10 @@ impl TorrentStateLive {
             per_piece_locks: (0..lengths.total_pieces())
                 .map(|_| RwLock::new(()))
                 .collect(),
+            #[cfg(test)]
+            test_on_evict_after_unlock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_write_chunk_barrier: std::sync::Mutex::new(None),
             ratelimit_upload_tx,
             ratelimits,
         });
@@ -1483,6 +1506,17 @@ impl TorrentStateLive {
             let finished = pt.chunks().get_hns().finished();
             (evicted, finished)
         };
+        #[cfg(test)]
+        {
+            let hook = self
+                .test_on_evict_after_unlock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if evicted_bytes > 0 {
             let _ = self
                 .stats
@@ -3322,18 +3356,12 @@ impl PeerHandler {
                     } else {
                         IDLE_POLL_FAR_MS
                     };
-                    tokio::select! {
-                        res = aframe!(tokio::time::timeout(
-                            Duration::from_millis(poll_ms),
-                            &mut new_piece_notify
-                        )) => match res {
-                            Ok(()) => debug!("woken up, new pieces might be available"),
-                            Err(_) => debug!("woken up by sleep timer"),
-                        },
-                        _ = &mut bitfield_notify => {
-                            debug!("woken up by peer HAVE/bitfield update");
-                        }
-                    }
+                    wait_for_idle_chunk_wakeup(
+                        &mut new_piece_notify,
+                        &mut bitfield_notify,
+                        poll_ms,
+                    )
+                    .await;
                     if self.should_rotate_stalled(&mut stall) {
                         debug!(peer = ?self.addr, "rotating idle stalled peer while queued peers wait");
                         return Ok(());
@@ -3692,6 +3720,29 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+async fn wait_for_idle_chunk_wakeup(
+    new_pieces: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    bitfield: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    poll_ms: u64,
+) -> bool {
+    tokio::select! {
+        res = aframe!(tokio::time::timeout(
+            Duration::from_millis(poll_ms),
+            new_pieces
+        )) => {
+            match res {
+                Ok(()) => debug!("woken up, new pieces might be available"),
+                Err(_) => debug!("woken up by sleep timer"),
+            }
+            false
+        }
+        _ = bitfield => {
+            debug!("woken up by peer HAVE/bitfield update");
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4759,6 +4810,88 @@ mod stall_rotation_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_chunk_and_mark_barrier_rejects_after_concurrent_prune() {
+        let (_tmp, _session, live, spy, p0, p1) = make_test_live_with_spy().await;
+        // Mark only p1 as active window so prune treats p0 as abandoned.
+        spy.active_piece.store(p1.get(), Ordering::Release);
+        let peer_addr: SocketAddr = "127.0.0.1:6899".parse().unwrap();
+        {
+            let mut g = live.lock_write("seed_p0");
+            g.get_pieces_mut()
+                .unwrap()
+                .reserve_piece_for_test(p0, peer_addr);
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *live.test_write_chunk_barrier.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let writer_live = Arc::clone(&live);
+        let writer = tokio::task::spawn_blocking(move || {
+            let data = vec![0x42u8; 16384];
+            let piece = Piece::from_data(p0.get(), 0, &data);
+            let chunk_info = ChunkInfo {
+                piece_index: p0,
+                chunk_index: 0,
+                absolute_index: 0,
+                offset: 0,
+                size: 16384,
+            };
+            let counters = AtomicPeerCounters::default();
+            write_chunk_and_mark(&writer_live, peer_addr, &counters, &piece, &chunk_info)
+        });
+
+        // Wait until writer holds per_piece_locks[p0].read() and has passed the initial check.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer must reach barrier");
+
+        // Trigger prune concurrently; it must mark p0 retiring under _locked.write() and then wait
+        // for per_piece_locks[p0].write() while writer still holds read lock (I6).
+        live.stream_seek_epoch.fetch_add(1, Ordering::Release);
+        let pruner_live = Arc::clone(&live);
+        let pruner = tokio::task::spawn_blocking(move || {
+            pruner_live.prune_abandoned_inflight_pieces();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_retiring = false;
+        while Instant::now() < deadline {
+            if live
+                .lock_read("check_retiring")
+                .get_pieces()
+                .unwrap()
+                .is_retiring(p0)
+            {
+                saw_retiring = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(saw_retiring, "prune must mark p0 retiring while writer paused");
+
+        release_tx.send(()).expect("release writer barrier");
+        let write_res = writer.await.expect("writer join").expect("writer ok");
+        assert!(write_res.is_none(), "post-prune write must not complete");
+        pruner.await.expect("pruner join");
+
+        let chunk_info = ChunkInfo {
+            piece_index: p0,
+            chunk_index: 0,
+            absolute_index: 0,
+            offset: 0,
+            size: 16384,
+        };
+        let g = live.lock_read("verify_no_bit_and_not_retiring");
+        let pt = g.get_pieces().unwrap();
+        assert!(!pt.is_retiring(p0));
+        assert!(
+            !pt.chunks().is_chunk_downloaded(&chunk_info),
+            "post-prune chunk must not set chunk bit"
+        );
+    }
+
     #[tokio::test]
     async fn last_owner_disconnect_discards_abandoned_piece_and_requeues() {
         let (_tmp, _session, live, spy, p0, _p1) = make_test_live_with_spy().await;
@@ -4933,13 +5066,12 @@ mod stall_rotation_tests {
                 new_piece_notify.as_mut().enable();
                 let mut bitfield_notify = std::pin::pin!(handler.on_bitfield_notify.notified());
                 bitfield_notify.as_mut().enable();
-                tokio::select! {
-                    _ = tokio::time::timeout(
-                        Duration::from_millis(IDLE_POLL_FAR_MS),
-                        &mut new_piece_notify,
-                    ) => false,
-                    _ = &mut bitfield_notify => true,
-                }
+                wait_for_idle_chunk_wakeup(
+                    &mut new_piece_notify,
+                    &mut bitfield_notify,
+                    IDLE_POLL_FAR_MS,
+                )
+                .await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;

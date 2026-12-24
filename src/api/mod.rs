@@ -536,6 +536,10 @@ async fn handle_poster_search(
     Ok(Json(json!({ "results": results })).into_response())
 }
 
+#[cfg(test)]
+static TEST_DB_IMPORT_STARTED_TX: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    parking_lot::Mutex::new(None);
+
 async fn handle_db_import(
     State(state): State<AppState>,
     mut multipart: Multipart,
@@ -563,6 +567,10 @@ async fn handle_db_import(
     })?;
     let state_task = state.clone();
     let stats = tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(tx) = TEST_DB_IMPORT_STARTED_TX.lock().take() {
+            let _ = tx.send(());
+        }
         let _op_guard = state_task.settings_op_lock.lock().await;
         let prev_tls = {
             let cur = state_task.settings.read();
@@ -3477,7 +3485,9 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
         body.extend_from_slice(&bbolt_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        // Hold settings_op_lock so the import future is pending when we cancel the caller.
+        // Hold settings_op_lock so the import task blocks deterministically after starting.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        *TEST_DB_IMPORT_STARTED_TX.lock() = Some(started_tx);
         let lock_guard = state.settings_op_lock.lock().await;
         use tower::ServiceExt;
         let req = axum::http::Request::builder()
@@ -3490,11 +3500,13 @@ C7tnNTrvOQyV9GfcCw+L0+3vUNuTScrHcPLxXctwtXHnPOKk8w3+x5su
             .body(axum::body::Body::from(body))
             .expect("build request");
         let import_fut = app.oneshot(req);
-        let timed_out = tokio::time::timeout(Duration::from_millis(40), import_fut).await;
-        assert!(
-            timed_out.is_err(),
-            "caller should cancel while lock is held"
-        );
+        tokio::select! {
+            _ = import_fut => panic!("caller should remain pending while settings_op_lock is held"),
+            res = tokio::time::timeout(Duration::from_secs(2), started_rx) => {
+                res.expect("timed out waiting for import task start")
+                    .expect("import task dropped start signal");
+            }
+        }
         drop(lock_guard);
 
         // The owned background task must still complete and sync live state with redb.

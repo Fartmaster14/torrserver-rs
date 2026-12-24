@@ -3858,11 +3858,12 @@ mod tests {
         let mut total_wait = Duration::ZERO;
         for _ in 0..256 {
             let w = pacer.advance(t, 16 * 1024);
+            t += w;
             total_wait += w;
         }
         assert!(
-            total_wait >= Duration::from_secs(3),
-            "expected >= 3.0s cumulative wait after idle burst, got {total_wait:?}"
+            total_wait >= Duration::from_secs(3) && total_wait <= Duration::from_millis(3600),
+            "expected cumulative wait in [3.0s, 3.6s] after idle burst, got {total_wait:?}"
         );
     }
 

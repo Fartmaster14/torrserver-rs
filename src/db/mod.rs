@@ -39,6 +39,8 @@ pub struct TorrDb {
     json_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     fail_upsert: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    fail_list_raw: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TorrDb {
@@ -113,6 +115,8 @@ impl TorrDb {
             json_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             fail_upsert: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_list_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         let legacy_path = data_dir.join("config.db");
@@ -305,6 +309,12 @@ impl TorrDb {
     #[cfg(test)]
     pub(crate) fn set_fail_upsert(&self, fail: bool) {
         self.fail_upsert
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_list_raw(&self, fail: bool) {
+        self.fail_list_raw
             .store(fail, std::sync::atomic::Ordering::Release);
     }
 
@@ -518,6 +528,13 @@ impl TorrDb {
         &self,
         table_def: TableDefinition<&str, &[u8]>,
     ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        #[cfg(test)]
+        if self
+            .fail_list_raw
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            bail!("injected list_raw failure");
+        }
         match &self.backend {
             DbBackend::ReadWrite(db) => {
                 let read_txn = db.begin_read()?;

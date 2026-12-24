@@ -1242,7 +1242,25 @@ mod tests {
             .expect("supervisor must enter Starting gate");
 
         let stop_thread = std::thread::spawn(|| stop_server_with_timeout(Duration::from_secs(5)));
-        std::thread::sleep(Duration::from_millis(30));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_stop_requested = false;
+        while std::time::Instant::now() < deadline {
+            if matches!(
+                *lock_unpoisoned(&LIFECYCLE_LOCK),
+                LifecycleState::Starting {
+                    stop_requested: true,
+                    ..
+                }
+            ) {
+                saw_stop_requested = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            saw_stop_requested,
+            "stop_server must mark Starting.stop_requested before releasing gate"
+        );
         release_tx.send(()).expect("release starting gate");
 
         let start_res = start_thread.join().expect("start thread join");
