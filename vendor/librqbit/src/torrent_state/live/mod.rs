@@ -2406,6 +2406,9 @@ impl PeerHandler {
                 if !released.is_empty() {
                     self.state.new_pieces_notify.notify_waiters();
                 }
+                if let Some(err) = captured_err {
+                    return Err(err);
+                }
                 return Ok(());
             }
             s @ PeerState::Queued | s @ PeerState::Dead => {
@@ -2421,6 +2424,9 @@ impl PeerHandler {
                 if !released.is_empty() {
                     self.state.new_pieces_notify.notify_waiters();
                 }
+                if let Some(err) = captured_err {
+                    return Err(err);
+                }
                 return Ok(());
             }
         };
@@ -2428,7 +2434,10 @@ impl PeerHandler {
         let mut backoff: Option<Duration> = None;
         let mut drop_peer_exhausted = false;
 
-        if error.is_none() {
+        if captured_err.is_some() {
+            trace!("torrent paused/stopped while peer died, marking NotNeeded");
+            pe.value_mut().set_state(PeerState::NotNeeded, peers);
+        } else if error.is_none() {
             trace!("peer died without errors, not re-queueing");
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
         } else {
@@ -5044,6 +5053,57 @@ mod stall_rotation_tests {
         assert!(
             live.banned_ips.read().contains(&bad_peer.ip()),
             "zero-delivery hedger must not shield single corrupt contributor from IP ban"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_peer_died_on_paused_torrent_marks_not_needed_and_returns_err() {
+        let (_tmp, _session, live, _spy, _p0, _p1) = make_test_live_with_spy().await;
+        let peer_addr: SocketAddr = "127.0.0.1:6896".parse().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        live.peers.states.insert(
+            peer_addr,
+            Peer::new_live_for_incoming_connection(
+                peer_addr,
+                Id20::new([4u8; 20]),
+                tx.clone(),
+                &live.peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        // Simulate paused torrent where `pieces` is None -> `ChunkTrackerEmpty`.
+        {
+            let mut g = live.lock_write("pause_pieces");
+            let _ = g.pieces.take();
+        }
+        let handler = PeerHandler {
+            state: Arc::clone(&live),
+            counters: Arc::new(AtomicPeerCounters::default()),
+            flow_control: Mutex::new(PeerFlowControl::new(16)),
+            dial_permit: Mutex::new(None),
+            live_permit: Mutex::new(None),
+            probe_permit: Mutex::new(None),
+            on_handshake_notify: Notify::new(),
+            on_bitfield_notify: Notify::new(),
+            addr: peer_addr,
+            incoming: false,
+            tx,
+            first_message_received: AtomicBool::new(true),
+            pending_upload_requests: AtomicUsize::new(0),
+            upload_choke: UploadChokeState::new(true),
+            cancel_token: CancellationToken::new(),
+            client_name_and_version: String::new(),
+        };
+        let res = handler.on_peer_died(Some(Error::Disconnect));
+        assert!(res.is_err(), "captured ChunkTrackerEmpty must be propagated");
+        let is_not_needed = live
+            .peers
+            .states
+            .get(&peer_addr)
+            .is_some_and(|p| matches!(p.value().get_state(), PeerState::NotNeeded));
+        assert!(
+            is_not_needed,
+            "peer must transition to NotNeeded (not Dead) when torrent is paused"
         );
     }
 }

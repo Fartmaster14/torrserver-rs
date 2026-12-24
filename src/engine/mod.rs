@@ -840,6 +840,9 @@ impl TorrEngine {
         let sets = self.inner.settings.read().clone();
         let bg_engine = self.clone();
         tokio::spawn(async move {
+            if bg_engine.inner.stopped.load(Ordering::Acquire) {
+                return;
+            }
             bg_engine.refresh_trackers_list_if_needed(&sets).await;
         });
         if let Err(err) = self.ensure_session().await {
@@ -2045,16 +2048,16 @@ impl TorrEngine {
                 Err(err) => {
                     let prev_handle = prev_snapshot.8;
                     if created_new_entry {
-                        {
+                        let _cleanup_guard = {
                             let mut entry = entry_arc.write();
                             entry.removed = true;
                             entry.handle = None;
+                            entry.cleanup_pending += 1;
                             entry.info_notify.notify_waiters();
-                        }
-                        let _ = self
-                            .inner
-                            .torrents
-                            .remove_if(&hash, |_, v| Arc::ptr_eq(v, &entry_arc));
+                            EntryCleanupGuard {
+                                entry: Arc::clone(&entry_arc),
+                            }
+                        };
                         if sess
                             .get(TorrentIdOrHash::Id(handle.id()))
                             .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
@@ -2062,8 +2065,12 @@ impl TorrEngine {
                             let _ = sess.delete(TorrentIdOrHash::Id(handle.id()), false).await;
                         }
                         self.inner.ram_factory.remove_cache(&id20);
+                        let _ = self
+                            .inner
+                            .torrents
+                            .remove_if(&hash, |_, v| Arc::ptr_eq(v, &entry_arc));
                     } else {
-                        {
+                        let cleanup_guard = {
                             let mut entry = entry_arc.write();
                             entry.title = prev_snapshot.0;
                             entry.poster = prev_snapshot.1;
@@ -2074,9 +2081,16 @@ impl TorrEngine {
                             entry.stat = prev_snapshot.6;
                             entry.saved_in_db = prev_snapshot.7;
                             entry.handle = prev_handle.clone();
+                            let cg = prev_handle.is_none().then(|| {
+                                entry.cleanup_pending += 1;
+                                EntryCleanupGuard {
+                                    entry: Arc::clone(&entry_arc),
+                                }
+                            });
                             entry.info_notify.notify_waiters();
-                        }
-                        if prev_handle.is_none() {
+                            cg
+                        };
+                        if let Some(_cg) = cleanup_guard {
                             if sess
                                 .get(TorrentIdOrHash::Id(handle.id()))
                                 .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
@@ -3745,6 +3759,9 @@ impl TorrEngine {
                         "TrackersListURL returned no supported http/https/udp trackers; falling back to DefaultTrackers"
                     );
                 } else {
+                    if self.inner.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     tracing::info!(
                         url = %url,
                         count = parsed.len(),
@@ -4295,7 +4312,10 @@ fn decode_torrshash(raw: &str) -> anyhow::Result<ParsedLink> {
     const MAX_TORRSHASH_INFLATED_LEN: usize = 64 * 1024;
 
     let trimmed = raw.trim();
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("torrs://") {
+    let rest = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("torrs://"))
+    {
         trimmed[8..].trim()
     } else {
         bail!("not a torrs:// link");
@@ -4380,7 +4400,10 @@ pub fn parse_link(raw: &str) -> anyhow::Result<ParsedLink> {
         bail!("torrent link is empty");
     }
 
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("torrs://") {
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("torrs://"))
+    {
         return decode_torrshash(trimmed);
     }
 
@@ -8547,5 +8570,124 @@ mod tests {
             .expect("stale gen fallback");
         drop(s2);
         engine.stop().await;
+    }
+
+    #[test]
+    fn parse_link_multibyte_utf8_near_byte_8_does_not_panic() {
+        // NB-0: multibyte characters straddling byte index 8 must never panic.
+        let euro = parse_link("€€€€€€€€").expect("euro string");
+        assert!(euro.hash.is_none());
+        let cyr = parse_link("aФильм12345").expect("cyrillic string");
+        assert!(cyr.hash.is_none());
+        // Upper-case TORRS:// still dispatches case-insensitively to decode_torrshash.
+        assert!(decode_torrshash("€€€€€€€€").is_err());
+        assert!(parse_link("TORRS://").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_duplicate_upload_with_failing_db_leaves_consistent_state() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let engine =
+            TorrEngine::new_with_mode(cfg, db, Arc::new(RwLock::new(BTSets::default())), false)
+                .expect("engine");
+
+        let piece_len = 16 * 1024usize;
+        let data = vec![0x66u8; piece_len];
+        let digest = Sha1::digest(&data);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "d4:infod6:lengthi{}e4:name11:duprace.bin12:piece lengthi{piece_len}e6:pieces20:",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&digest);
+        raw.extend_from_slice(b"ee");
+        let raw_bytes = Bytes::from(raw);
+
+        engine.inner.db.set_fail_upsert(true);
+        let e1 = engine.clone();
+        let e2 = engine.clone();
+        let b1 = raw_bytes.clone();
+        let b2 = raw_bytes.clone();
+        let (r1, r2) = tokio::join!(
+            e1.add_torrent_bytes(b1, "Race1", "", "", "", true),
+            e2.add_torrent_bytes(b2, "Race2", "", "", "", true),
+        );
+        assert!(r1.is_err() || r2.is_err());
+        engine.inner.db.set_fail_upsert(false);
+
+        // Either completely rolled back or clean retry succeeds with consistent state.
+        let ok = engine
+            .add_torrent_bytes(raw_bytes, "Clean", "", "", "", true)
+            .await
+            .expect("clean retry after concurrent failure");
+        let entry_arc = engine.inner.torrents.get(&ok.hash).expect("entry").clone();
+        assert!(entry_arc.read().saved_in_db);
+        assert!(entry_arc.read().handle.is_some());
+        assert!(engine.get_ram_cache_for_hash(&ok.hash).is_some());
+        engine.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn engine_stop_completes_cleanly_after_start_with_tracker_refresh() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = Arc::new(AppConfig {
+            port: 0,
+            ips: vec![],
+            data_dir: dir.path().to_path_buf(),
+            http_auth: false,
+            read_only: false,
+            search_without_auth: false,
+            max_size: 0,
+            web_dir: None,
+            torrent_addr: None,
+            proxy_url: None,
+            torrents_dir: None,
+            ssl: false,
+            ssl_port: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ips: vec![],
+            ssl_only: false,
+            exe_path: None,
+            embedded_android: false,
+        });
+        let db = TorrDb::open(dir.path(), false).expect("open db");
+        let sets = Arc::new(RwLock::new(BTSets {
+            trackers_list_url: "http://127.0.0.1:9/trackers.txt".to_owned(),
+            ..BTSets::default()
+        }));
+        let engine = TorrEngine::new_with_mode(cfg, db, sets, false).expect("engine");
+        engine.start().await.expect("start");
+        tokio::time::timeout(Duration::from_secs(3), engine.stop())
+            .await
+            .expect("engine.stop must not block on background tracker refresh");
+        assert!(engine.inner.stopped.load(Ordering::Acquire));
     }
 }

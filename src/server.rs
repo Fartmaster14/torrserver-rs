@@ -233,11 +233,14 @@ impl BoundEmbeddedServer {
         };
         let engine_drain = async {
             engine_start_handle.abort();
-            if tokio::time::timeout_at(drain_deadline, &mut engine_start_handle)
+            let abort_budget = drain_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(250));
+            if tokio::time::timeout(abort_budget, &mut engine_start_handle)
                 .await
                 .is_err()
             {
-                info!("embedded engine start abort timeout elapsed");
+                tracing::debug!("embedded engine start abort timeout elapsed");
             }
             if tokio::time::timeout_at(drain_deadline, engine_for_shutdown.stop())
                 .await
@@ -403,11 +406,11 @@ pub async fn run_cli_server(
     }
 
     engine_start_handle.abort();
-    if tokio::time::timeout_at(drain_deadline, &mut engine_start_handle)
+    if tokio::time::timeout(Duration::from_millis(250), &mut engine_start_handle)
         .await
         .is_err()
     {
-        info!("engine start abort timeout elapsed");
+        tracing::debug!("engine start abort timeout elapsed");
     }
     engine_for_shutdown.stop().await;
 

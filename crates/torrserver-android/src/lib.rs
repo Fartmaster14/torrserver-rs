@@ -168,6 +168,35 @@ struct TestStartingGate {
 #[cfg(test)]
 static TEST_STARTING_GATE: Mutex<Option<TestStartingGate>> = Mutex::new(None);
 
+#[cfg(test)]
+static TEST_STARTING_PANIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct StartingCleanupGuard {
+    generation: u64,
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    armed: bool,
+}
+
+impl StartingCleanupGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartingCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
+            if matches!(&*state, LifecycleState::Starting { generation, .. } if *generation == self.generation)
+            {
+                *state = LifecycleState::Stopped;
+                signal_condvar(&self.exited);
+            }
+        }
+    }
+}
+
 static INIT_ONCE: Once = Once::new();
 static LIFECYCLE_LOCK: Mutex<LifecycleState> = Mutex::new(LifecycleState::Stopped);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -304,17 +333,19 @@ fn start_server_inner(
         }
     };
 
-    let clear_starting = || {
-        let mut state = lock_unpoisoned(&LIFECYCLE_LOCK);
-        if matches!(&*state, LifecycleState::Starting { generation, .. } if *generation == my_generation)
-        {
-            *state = LifecycleState::Stopped;
-            signal_condvar(&exited);
-        }
+    let mut starting_guard = StartingCleanupGuard {
+        generation: my_generation,
+        exited: Arc::clone(&exited),
+        armed: true,
     };
 
+    #[cfg(test)]
+    if TEST_STARTING_PANIC.swap(false, Ordering::AcqRel) {
+        panic!("injected panic after Starting transition");
+    }
+
     if let Err(err) = std::fs::create_dir_all(&data_dir) {
-        clear_starting();
+        drop(starting_guard);
         return Err(FfiServerError::InitFailed {
             msg: format!("failed to prepare data_dir {}: {err}", data_dir.display()),
         });
@@ -350,7 +381,7 @@ fn start_server_inner(
     {
         Ok(rt) => rt,
         Err(err) => {
-            clear_starting();
+            drop(starting_guard);
             return Err(FfiServerError::InitFailed {
                 msg: format!("failed to build Tokio runtime: {err}"),
             });
@@ -449,7 +480,7 @@ fn start_server_inner(
     let join_handle = match spawn_res {
         Ok(jh) => jh,
         Err(err) => {
-            clear_starting();
+            drop(starting_guard);
             return Err(FfiServerError::InitFailed {
                 msg: format!("failed to spawn server supervisor thread: {err}"),
             });
@@ -482,6 +513,7 @@ fn start_server_inner(
                         generation: my_generation,
                         handle,
                     };
+                    starting_guard.disarm();
                     true
                 } else {
                     *state = LifecycleState::Running {
@@ -489,6 +521,7 @@ fn start_server_inner(
                         config: running_fp,
                         handle,
                     };
+                    starting_guard.disarm();
                     false
                 }
             };
@@ -503,12 +536,12 @@ fn start_server_inner(
         }
         Ok(Err(err)) => {
             let _ = join_handle.join();
-            clear_starting();
+            drop(starting_guard);
             Err(err)
         }
         Err(_) => {
             let _ = join_handle.join();
-            clear_starting();
+            drop(starting_guard);
             Err(FfiServerError::InitFailed {
                 msg: "server thread exited before binding socket".to_owned(),
             })
@@ -1310,5 +1343,36 @@ mod tests {
             .expect("cleanup must succeed once on_stopped returns");
         assert!(!is_server_stopping());
         assert!(!is_server_running());
+    }
+
+    #[test]
+    fn ffi_panic_after_starting_transition_resets_state_to_stopped() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_server();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        TEST_STARTING_PANIC.store(true, Ordering::Release);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            start_server_inner(
+                FfiServerConfig {
+                    bind_addr: alloc_ephemeral_addr(),
+                    data_dir: dir.path().to_string_lossy().into_owned(),
+                    read_only: false,
+                    http_auth: false,
+                    search_without_auth: false,
+                    worker_threads: 2,
+                },
+                Box::new(TestCallback {
+                    tx: mpsc::channel().0,
+                }),
+            )
+        }));
+        assert!(res.is_err(), "expected injected panic");
+        assert!(
+            matches!(*lock_unpoisoned(&LIFECYCLE_LOCK), LifecycleState::Stopped),
+            "StartingCleanupGuard must reset lifecycle to Stopped on unwind"
+        );
+        assert!(!is_server_running());
+        assert!(!is_server_stopping());
     }
 }
